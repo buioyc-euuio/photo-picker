@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Photo Picker</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header>
+    <div class="brand">Photo Picker</div>
+    <div class="dirs">
+      <button class="dir-chip" id="srcChip" title="更換輸入資料夾"><b>輸入</b><span id="srcPath">—</span></button>
+      <span class="arrow">→</span>
+      <button class="dir-chip" id="dstChip" title="更換輸出資料夾"><b>輸出</b><span id="dstPath">—</span></button>
+      <button class="refresh-btn" id="refreshBtn" title="重新讀取輸入 / 輸出資料夾（R）"><span class="ri">⟳</span> 重新讀取 <kbd>R</kbd></button>
+    </div>
+    <div class="spacer"></div>
+    <div class="keys">
+      <span><kbd>↑</kbd><kbd>↓</kbd> 上一張 / 下一張</span>
+      <span><kbd>→</kbd> 標記</span>
+      <span><kbd>←</kbd> 取消標記</span>
+      <span><kbd>Space</kbd> 播放 / 暫停</span>
+      <span><kbd>S</kbd> 儲存標記</span>
+    </div>
+  </header>
+
+  <main>
+    <section class="browser">
+      <aside class="list-pane">
+        <div class="filters" id="filters">
+          <button data-f="all" class="on">All</button>
+          <button data-f="image">Photos</button>
+          <button data-f="video">Videos</button>
+          <button data-f="unsaved">Unsaved</button>
+        </div>
+        <div class="list" id="list" tabindex="-1"></div>
+        <div class="list-foot" id="listFoot"></div>
+      </aside>
+
+      <div class="viewer">
+        <div class="stage" id="stage"></div>
+        <div class="info">
+          <span class="badge" id="badge"></span>
+          <span class="fname" id="fname"></span>
+          <span class="meta" id="meta"></span>
+        </div>
+      </div>
+    </section>
+
+    <section class="saved-pane">
+      <div class="saved-head">
+        <h2>Stashed <span class="count" id="stashCount">0</span></h2>
+        <button id="commitBtn" class="primary" disabled>Save to folder <kbd>S</kbd></button>
+      </div>
+      <div class="grid" id="stashGrid"></div>
+      <div class="saved-head">
+        <h2>In folder <span class="count" id="savedCount">0</span></h2>
+      </div>
+      <div class="grid" id="savedGrid"></div>
+    </section>
+  </main>
+
+  <div class="toast" id="toast"></div>
+  <div class="ctx" id="ctxMenu"></div>
+
+  <div class="fd-backdrop" id="folderDlg">
+    <div class="fd" role="dialog" aria-labelledby="fdTitle">
+      <h2 id="fdTitle">選擇資料夾</h2>
+      <p class="fd-note" id="fdNote"></p>
+
+      <label class="fd-field">
+        <span class="fd-label">輸入資料夾<small>要瀏覽的照片 / 影片</small></span>
+        <input id="fSource" spellcheck="false" placeholder="例如 D:\美國第四周0714-0720（可直接貼上路徑）">
+        <button type="button" class="fd-native" title="用 Windows 內建的選擇資料夾視窗（跟檔案總管一樣）">📂 Windows 選擇…</button>
+      </label>
+      <label class="fd-field">
+        <span class="fd-label">輸出資料夾<small>按 → 標記、按 S 複製到這裡</small></span>
+        <input id="fTarget" spellcheck="false" placeholder="例如 E:\美國之旅照片萃取\oceanside">
+        <button type="button" class="fd-native" title="用 Windows 內建的選擇資料夾視窗（跟檔案總管一樣）">📂 Windows 選擇…</button>
+      </label>
+
+      <div class="fd-browser">
+        <div class="fd-bar">
+          <button type="button" id="fdUp" title="上一層">↑ 上一層</button>
+          <div class="fd-crumbs" id="fdCrumbs"></div>
+        </div>
+        <div class="fd-list" id="fdList"></div>
+        <div class="fd-foot">
+          <span id="fdCount"></span>
+          <span class="fd-mkdir" id="fdMkdir" hidden>
+            <input id="fdNewName" placeholder="新資料夾名稱" spellcheck="false">
+            <button type="button" id="fdMkdirBtn">＋ 新增</button>
+          </span>
+          <button type="button" class="primary" id="fdPick">選擇此資料夾作為 <span id="fdFor">輸入資料夾</span></button>
+        </div>
+      </div>
+
+      <div class="fd-recent-wrap" hidden>
+        <div class="fd-label-sm">最近使用</div>
+        <div class="fd-recent" id="fdRecent"></div>
+      </div>
+
+      <div class="fd-defaults">
+        <div class="fd-label-sm">預設資料夾（每次啟動自動開啟）</div>
+        <div class="fd-def-paths" id="fdDefPaths"></div>
+        <div class="fd-def-btns">
+          <button type="button" id="fdUseDef">↺ 使用預設</button>
+          <button type="button" id="fdSaveDef">★ 把上面兩個設為預設</button>
+        </div>
+      </div>
+
+      <div class="fd-error" id="fdError"></div>
+      <div class="fd-actions">
+        <button type="button" id="fdCancel">取消</button>
+        <button type="button" class="primary" id="fdApply">套用</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="folders.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

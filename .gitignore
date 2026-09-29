@@ -1,0 +1,6 @@
+# Cache (thumbnails, transcodes, SSD read-ahead) — large, regenerated automatically
+.cache/
+
+# Personal folder paths and stash lists — written by the UI at runtime
+config.json
+state.json

@@ -26,8 +26,14 @@ const TRANS_DIR = path.join(CACHE, 'transcoded');
 for (const d of [THUMB_DIR, TRANS_DIR]) fs.mkdirSync(d, { recursive: true });
 
 // ---------- settings ----------
-let SRC = config.sourceDir || '';                 // folder being browsed
-let ONLY = config.sourceFiles || null;            // file names, when only some photos of SRC were picked
+const idOf = (p) => sha(path.resolve(p).toLowerCase()); // short stable id for a path: cache file names, photo keys
+function sha(s) { return crypto.createHash('sha1').update(s).digest('hex').slice(0, 12); }
+// Folders being browsed. `only` holds file names when just some photos of a folder were picked.
+// A photo is identified by its key "<folder id>/<file name>", because two folders can hold the same file name.
+const asSource = (dir, only) => ({ dir: path.resolve(dir), only: only || null, id: idOf(dir) });
+let SOURCES = (config.sources || (config.sourceDir ? [{ dir: config.sourceDir, only: config.sourceFiles }] : [])).map((s) => asSource(s.dir, s.only));
+delete config.sourceDir; delete config.sourceFiles; // replaced by `sources` in 2.2
+const selection = () => sha(SOURCES.map((s) => s.id).join());
 config.base ||= (config.defaults && config.defaults.targetDir) || [path.join(os.homedir(), 'Pictures'), os.homedir()].find((p) => fs.existsSync(p)); // tag folders are created here
 // Three workflows, each with its own tags, its own answers per photo, and its own move/copy choice.
 // A tag's name is its folder name; `dir` overrides the location with an existing folder.
@@ -60,8 +66,7 @@ const kindOf = (name) => {
   return IMAGE_EXT.has(ext) ? 'image' : VIDEO_EXT.has(ext) ? 'video' : null;
 };
 const isHeic = (name) => /\.hei[cf]$/i.test(name);
-// Short stable id for a path: used in cache file names and media URLs.
-const idOf = (p) => crypto.createHash('sha1').update(path.resolve(p).toLowerCase()).digest('hex').slice(0, 12);
+
 const isDir = async (p) => { try { return (await fsp.stat(p)).isDirectory(); } catch { return false; } };
 const samePath = (a, b) => path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase();
 
@@ -74,20 +79,42 @@ const save = (file, obj) => (writes = writes.catch(() => {}).then(async () => {
   await fsp.rename(file + '.tmp', file);
 }));
 const saveState = () => save(STATE_FILE, () => state);
-const saveConfig = () => save(CONFIG_FILE, () => ({ ...config, port: PORT, sourceDir: SRC, sourceFiles: ONLY }));
-function folder() {
-  const f = (state.folders[SRC] ||= {});
+const saveConfig = () => save(CONFIG_FILE, () => ({ ...config, port: PORT, sources: SOURCES.map(({ dir, only }) => ({ dir, only })) }));
+function folder(dir) {
+  const f = (state.folders[dir] ||= {});
   f.sets ||= {};
   if (f.stash) { f.sets.pick = Object.fromEntries(f.stash.map((n) => [n, 'highlight'])); delete f.stash; } // from the first version
   return f;
 }
-const answers = () => (folder().sets[activeSet().id] ||= {}); // photo name -> tag id, for the active workflow
+const answers = (dir) => (folder(dir).sets[activeSet().id] ||= {}); // photo name -> tag id, for the active workflow
 
 // ---------- listing ----------
 const srcSizes = new Map(); // path -> size from the last listing (lets the cache skip touching the drive)
-function timeOf(name, st) {
+// When a photo was taken: from a YYYYMMDD_HHMMSS name, else the camera's EXIF date, else the file date.
+const shotTimes = new Map();
+const exifLimit = limiter(16);
+async function timeOf(file, name, st) {
   const m = name.match(/^(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})/);
-  return m ? +new Date(+m[1], m[2] - 1, +m[3], +m[4], +m[5], +m[6]) : st.mtimeMs;
+  if (m) return +new Date(+m[1], m[2] - 1, +m[3], +m[4], +m[5], +m[6]);
+  if (!/\.(jpe?g|hei[cf])$/i.test(name)) return st.mtimeMs;
+  const id = `${file}|${st.size}|${st.mtimeMs}`;
+  if (!shotTimes.has(id)) shotTimes.set(id, await exifLimit(() => exifTime(file)).catch(() => 0));
+  return shotTimes.get(id) || st.mtimeMs;
+}
+async function exifTime(file) {
+  const fh = await fsp.open(file);
+  let b;
+  try { const r = await fh.read(Buffer.alloc(256 << 10), 0, 256 << 10, 0); b = r.buffer.subarray(0, r.bytesRead); } finally { await fh.close(); }
+  for (let at = b.indexOf('Exif\0\0'); at >= 0; at = b.indexOf('Exif\0\0', at + 6)) {
+    const t = b.subarray(at + 6), mark = t.toString('latin1', 0, 4);
+    if (mark !== 'II*\0' && mark !== 'MM\0*') continue;
+    const u16 = (o) => (mark[0] === 'I' ? t.readUInt16LE(o) : t.readUInt16BE(o)), u32 = (o) => (mark[0] === 'I' ? t.readUInt32LE(o) : t.readUInt32BE(o));
+    const find = (ifd, id) => { for (let i = 0, n = u16(ifd); i < n; i++) if (u16(ifd + 2 + i * 12) === id) return u32(ifd + 10 + i * 12); return 0; };
+    const exif = find(u32(4), 0x8769), date = exif && (find(exif, 0x9003) || find(exif, 0x9004));
+    const d = date && /^(\d{4}):(\d\d):(\d\d) (\d\d):(\d\d):(\d\d)/.exec(t.toString('latin1', date, date + 19));
+    if (d && +d[1]) return +new Date(+d[1], d[2] - 1, +d[3], +d[4], +d[5], +d[6]);
+  }
+  return 0;
 }
 async function listMedia(dir, only) {
   // USB devices sometimes fail a directory read outright: retry once.
@@ -99,7 +126,7 @@ async function listMedia(dir, only) {
       const st = await fsp.stat(path.join(dir, name));
       if (!st.isFile()) return null;
       srcSizes.set(path.join(dir, name), st.size);
-      return { name, kind: kindOf(name), size: st.size, time: timeOf(name, st) };
+      return { name, kind: kindOf(name), size: st.size, time: await timeOf(path.join(dir, name), name, st) };
     } catch { return null; } // locked or vanished mid-scan
   }));
   return files.filter(Boolean).sort((a, b) => a.time - b.time || a.name.localeCompare(b.name, 'en'));
@@ -111,6 +138,14 @@ const countMedia = async (dir) => (await fsp.readdir(dir).catch(() => [])).filte
 function safeJoin(root, name) {
   if (!root || typeof name !== 'string' || !name || name.startsWith('.') || /[/\\]/.test(name)) return null;
   return path.join(root, name);
+}
+
+// Photo key -> { source, name, file }, or null unless it names a file directly inside an opened folder.
+function find(key) {
+  const [id, ...rest] = String(key).split('/');
+  const source = SOURCES.find((s) => s.id === id), name = rest.join('/');
+  const file = source && safeJoin(source.dir, name);
+  return file ? { source, name, file } : null;
 }
 
 // ---------- native Windows folder dialog ----------
@@ -153,6 +188,8 @@ const MAC_PICK = `on run argv
   try
     if what is "files" then
       set picked to choose file with prompt msg of type {"public.image", "public.movie"} default location (POSIX file start) with multiple selections allowed
+    else if what is "folders" then
+      set picked to choose folder with prompt msg default location (POSIX file start) with multiple selections allowed
     else
       set picked to {choose folder with prompt msg default location (POSIX file start)}
     end if
@@ -165,9 +202,9 @@ const MAC_PICK = `on run argv
   end repeat
   return out
 end run`;
-// Returns one path (folder) or newline-separated paths (files); null when cancelled.
-async function pickNativeMac({ title, initial, files }) {
-  const out = await run('/usr/bin/osascript', ['-e', MAC_PICK, title, initial || '', files ? 'files' : 'folder']);
+// Returns newline-separated paths; null when cancelled.
+async function pickNativeMac({ title, initial, files, multi }) {
+  const out = await run('/usr/bin/osascript', ['-e', MAC_PICK, title, initial || '', files ? 'files' : multi ? 'folders' : 'folder']);
   return out.split('\n').filter(Boolean).map((p) => path.resolve(p)).join('\n') || null; // resolve() drops the trailing slash
 }
 
@@ -175,11 +212,11 @@ const winHelper = (mode, req) => run('powershell.exe', ['-NoProfile', '-Executio
   path.join(ROOT, 'win-helper.ps1'), '-Mode', mode], { input: Buffer.from(JSON.stringify(req), 'utf8').toString('base64') });
 
 let pickBusy = false;
-async function pickNative({ title, ok, initial, files }) {
+async function pickNative({ title, ok, initial, files, multi }) {
   if (pickBusy) throw new Error('選擇資料夾視窗已經開著了');
   pickBusy = true;
   try {
-    if (IS_MAC) return await pickNativeMac({ title, initial, files });
+    if (IS_MAC) return await pickNativeMac({ title, initial, files, multi });
     if (files) {
       const ext = [...IMAGE_EXT, ...VIDEO_EXT].map((e) => `*${e}`).join(';');
       const out = (await winHelper('files', { title, initial: path.resolve(initial || os.homedir()), filter: `照片與影片|${ext}` })).trim();
@@ -188,7 +225,7 @@ async function pickNative({ title, ok, initial, files }) {
     if (!picker || picker.dead) picker = startPicker();
     const p = picker;
     await p.ready;
-    const req = Buffer.from(JSON.stringify({ title, ok, initial: initial || '' }), 'utf8').toString('base64');
+    const req = Buffer.from(JSON.stringify({ title, ok, initial: initial || '', multi: !!multi }), 'utf8').toString('base64');
     p.proc.stdin.write(req + '\n');
     const line = await p.next();
     if (line.startsWith('ERR ')) throw new Error(Buffer.from(line.slice(4), 'base64').toString('utf8'));
@@ -200,30 +237,105 @@ async function pickNative({ title, ok, initial, files }) {
 if (process.platform === 'win32') picker = startPicker(); // warm it up now, so the first click is instant
 
 // ---------- choosing what to browse ----------
-async function openSource(dir, only = null) {
-  if (!(await isDir(dir))) throw new Error(`找不到資料夾：${dir}`);
-  SRC = path.resolve(dir);
-  ONLY = only;
-  state.recent = [SRC, ...state.recent.filter((p) => p !== SRC)].slice(0, 8);
+// list: [{ dir, only }]
+async function openSources(list) {
+  const next = new Map();
+  for (const { dir, only } of list) {
+    if (!dir || !(await isDir(dir))) throw new Error(`找不到資料夾：${dir}`);
+    const s = asSource(dir, only), had = next.get(s.id);
+    if (!had) next.set(s.id, s); // the same folder twice counts once; the whole folder wins over a few of its photos
+    else had.only = had.only && s.only ? [...new Set([...had.only, ...s.only])] : null;
+  }
+  if (!next.size) throw new Error('沒有選到資料夾');
+  SOURCES = [...next.values()];
+  const dirs = SOURCES.map((s) => s.dir);
+  state.recent = [...dirs, ...state.recent.filter((p) => !dirs.includes(p))].slice(0, 8);
   await Promise.all([saveConfig(), saveState()]);
 }
+// Whole folders plus single photos, wherever they are.
+const openPaths = (dirs, files) => {
+  const by = new Map();
+  for (const f of files) by.set(path.dirname(f), [...(by.get(path.dirname(f)) || []), path.basename(f)]);
+  return openSources([...dirs.map((dir) => ({ dir })), ...[...by].map(([dir, only]) => ({ dir, only }))]);
+};
 async function apiPick({ what, initial }) {
-  const start = [initial, what === 'files' && SRC, SRC && path.dirname(SRC), config.base].filter(Boolean);
+  const last = SOURCES[0]?.dir;
+  const start = [initial, what === 'files' && last, last && path.dirname(last), config.base].filter(Boolean);
   let from = '';
   for (const p of start) if (await isDir(p)) { from = p; break; }
-  const title = { folder: '選擇要整理的照片資料夾', files: '選擇要整理的照片（可按住 ⌘ 或 ⇧ 多選）',
+  const title = { folder: `選擇要整理的照片資料夾（按住 ${IS_MAC ? '⌘' : 'Ctrl'} 可選多個）`, files: `選擇要整理的照片（可按住 ${IS_MAC ? '⌘ 或 ⇧' : 'Ctrl 或 Shift'} 多選）`,
     base: '選擇標籤資料夾要放在哪裡', tag: '選擇這個標籤要存到哪個資料夾' }[what];
   if (!title) throw new Error('bad request');
-  const picked = await pickNative({ title, ok: '選擇', initial: from, files: what === 'files' });
+  const picked = await pickNative({ title, ok: '選擇', initial: from, files: what === 'files', multi: what === 'folder' });
   if (!picked) return { cancelled: true };
-  if (what === 'folder') await openSource(picked);
-  else if (what === 'files') {
-    const list = picked.split('\n').filter(Boolean);
-    const dir = path.dirname(list[0]);
-    if (list.some((p) => path.dirname(p) !== dir)) throw new Error('請選擇同一個資料夾裡的照片');
-    await openSource(dir, list.map((p) => path.basename(p)));
-  }
+  const list = picked.split('\n').filter(Boolean);
+  if (what === 'folder') await openPaths(list, []);
+  else if (what === 'files') await openPaths([], list);
   return { path: picked };
+}
+
+// ---------- drag and drop ----------
+// A browser never tells the page where a dropped folder is. macOS keeps the file URLs of the last drag on the
+// "drag" pasteboard, so ask there and accept the answer only if the names match what the page received.
+const MAC_DRAG = `ObjC.import('AppKit');
+function run() {
+  const pb = $.NSPasteboard.pasteboardWithName('Apple CFPasteboard drag');
+  const r = pb.readObjectsForClassesOptions($([$.NSURL.class]), $({ NSPasteboardURLReadingFileURLsOnlyKey: true }));
+  return JSON.stringify(r.isNil() ? [] : ObjC.unwrap(r).map((u) => ObjC.unwrap(u.path)));
+}`;
+// Elsewhere: look in the usual places for each dropped folder (same name and contents), and for one folder
+// holding all the dropped files. Returns the matches per item; more than one means we must not guess.
+const SKIP_DIRS = /^([.$].*|windows|program files.*|programdata|appdata|node_modules|library|system volume information|recovery)$/i;
+async function searchDropped(folders, files) {
+  const wanted = [...folders.map((f) => ({ ...f, found: [] })), ...(files.length ? [{ files, found: [] }] : [])];
+  const home = os.homedir(), seen = new Set();
+  let until = Date.now() + 8000, all = false;
+  const drives = IS_WIN ? [...'CDEFGHIJKLMNOPQRSTUVWXYZAB'].map((c) => `${c}:\\`) : [];
+  let level = [...SOURCES.flatMap((s) => [path.dirname(s.dir), s.dir]), config.base,
+    ...['Desktop', 'Pictures', 'Downloads', 'Documents', 'OneDrive'].map((d) => path.join(home, d)), home, ...drives].map((p) => path.resolve(p));
+  const visit = async (dir) => {
+    const id = dir.toLowerCase();
+    if (seen.has(id) || Date.now() > until) return [];
+    seen.add(id);
+    // A drive that doesn't answer (sleeping network share) must not hold up the rest.
+    const list = await Promise.race([fsp.readdir(dir, { withFileTypes: true }).catch(() => []), new Promise((r) => setTimeout(r, 2000, []))]);
+    const names = new Set(list.map((e) => e.name));
+    for (const w of wanted) {
+      if (w.files ? !w.files.every((f) => names.has(f.name)) : path.basename(dir) !== w.name || !w.sample.every((n) => names.has(n))) continue;
+      const sizes = await Promise.all((w.files || []).slice(0, 50).map((f) => fsp.stat(path.join(dir, f.name)).then((st) => st.size === f.size, () => false)));
+      if (sizes.every(Boolean)) w.found.push(dir);
+    }
+    if (!all && wanted.every((w) => w.found.length)) { all = true; until = Math.min(until, Date.now() + 1500); } // a little longer, to notice duplicates
+    return list.filter((e) => e.isDirectory() && !SKIP_DIRS.test(e.name)).map((e) => path.join(dir, e.name));
+  };
+  for (let depth = 0; depth < 6 && level.length && Date.now() < until; depth++) {
+    const next = [];
+    for (let i = 0; i < level.length; i += 32) next.push(...(await Promise.all(level.slice(i, i + 32).map(visit))).flat());
+    level = next;
+  }
+  return wanted;
+}
+// folders: [{ name, sample: [names inside] }], files: [{ name, size }]
+async function apiDrop({ folders = [], files = [] }) {
+  const str = (x) => typeof x === 'string' && x !== '';
+  if (!Array.isArray(folders) || !Array.isArray(files) || !(folders.length + files.length)
+    || !folders.every((f) => f && str(f.name) && Array.isArray(f.sample) && f.sample.every(str)) || !files.every((f) => f && str(f.name))) throw new Error('bad request');
+  if (IS_MAC) {
+    const paths = JSON.parse(await run('/usr/bin/osascript', ['-l', 'JavaScript', '-e', MAC_DRAG], { timeout: 5000 }));
+    const names = (list) => list.map((n) => n.normalize('NFC')).sort().join('/');
+    if (names(paths.map((p) => path.basename(p))) !== names([...folders, ...files].map((f) => f.name))) throw new Error('讀不到拖曳的位置，請從 Finder 拖曳，或按「選擇資料夾…」');
+    const dirs = [], single = [];
+    for (const p of paths) ((await isDir(p)) ? dirs : single).push(p);
+    await openPaths(dirs, single);
+  } else {
+    const wanted = await searchDropped(folders, files);
+    const label = (w) => (w.files ? '這些照片' : `「${w.name}」`);
+    const none = wanted.find((w) => !w.found.length), many = wanted.find((w) => w.found.length > 1);
+    if (none) throw new Error(`找不到${label(none)}的位置，請改按「選擇資料夾…」`);
+    if (many) throw new Error(`${label(many)}有不只一個相同的資料夾（${many.found.join('、')}），請改按「選擇資料夾…」`);
+    await openPaths(wanted.filter((w) => !w.files).map((w) => w.found[0]), wanted.filter((w) => w.files).flatMap((w) => w.files.map((f) => path.join(w.found[0], f.name))));
+  }
+  return { paths: SOURCES.map((s) => s.dir) };
 }
 
 // ---------- settings ----------
@@ -301,33 +413,31 @@ async function exclusive(total, fn) {
 
 async function apiTransfer({ mode, plan }) {
   if (mode !== 'move' && mode !== 'copy') throw new Error('bad mode');
-  if (!SRC || !(await isDir(SRC))) throw new Error('找不到照片資料夾（硬碟沒接上？）');
-  // `plan` is exactly what the confirmation showed: { tagId: [names] }.
+  // `plan` is exactly what the confirmation showed: { tagId: [photo keys] }.
   const todo = [];
   const set = activeSet();
-  for (const t of set.tags) for (const n of (plan && plan[t.id]) || []) todo.push([t, n]);
-  const srcDir = SRC;
-  const mine = answers();
+  // Resolved now, so choosing other folders meanwhile can't change what is moved.
+  for (const t of set.tags) for (const key of (plan && plan[t.id]) || []) { const f = find(key); todo.push([t, key, f, f && answers(f.source.dir)]); }
+  for (const dir of new Set(todo.map((x) => x[2]?.source.dir).filter(Boolean))) if (!(await isDir(dir))) throw new Error(`找不到 ${dir}（硬碟沒接上？）`);
   return exclusive(todo.length, async (j) => {
     set.mode = mode;
     const ready = new Map(); // tag id -> promise of its folder
     const claimed = new Set();
     const results = [];
-    const one = async ([t, name]) => {
+    const one = async ([t, key, f, mine]) => {
       const dir = tagDir(t);
       try {
-        const src = safeJoin(srcDir, name);
-        if (!src) throw new Error('bad name');
-        if (samePath(dir, srcDir)) throw new Error('照片已經在這個資料夾裡');
+        if (!f) throw new Error('bad name');
+        if (samePath(dir, f.source.dir)) throw new Error('照片已經在這個資料夾裡');
         if (!ready.has(t.id)) {
           // Only the tag folder itself is created; a missing parent means the drive is not connected.
           ready.set(t.id, fsp.mkdir(dir).catch((e) => { if (e.code !== 'EEXIST') throw new Error(e.code === 'ENOENT' ? `找不到 ${path.dirname(dir)}（硬碟沒接上？）` : e.message); }));
         }
         await ready.get(t.id);
-        const status = await transferOne(src, dir, mode, claimed);
-        results.push({ name, tag: t.id, status });
-        delete mine[name];
-      } catch (e) { results.push({ name, tag: t.id, status: 'error', error: e.message }); }
+        const status = await transferOne(f.file, dir, mode, claimed);
+        results.push({ key, tag: t.id, status });
+        delete mine[f.name];
+      } catch (e) { results.push({ key, tag: t.id, status: 'error', error: e.message }); }
       j.done++;
     };
     let next = 0;
@@ -358,11 +468,10 @@ async function trashFiles(files) {
     tell application "Finder" to delete fs
   end run`, ...files]);
 }
-async function apiTrash({ names }) {
-  const srcDir = SRC;
-  const files = (names || []).map((n) => safeJoin(srcDir, n));
-  if (!files.length || files.some((f) => !f || !kindOf(path.basename(f)))) throw new Error('bad name');
-  const mine = answers();
+async function apiTrash({ keys }) {
+  const found = (keys || []).map(find);
+  if (!found.length || found.some((f) => !f || !kindOf(f.name))) throw new Error('bad name');
+  const files = found.map((f) => f.file), mine = found.map((f) => answers(f.source.dir));
   return exclusive(files.length, async (j) => {
     let error = '';
     for (let i = 0; i < files.length; i += 50) {
@@ -371,7 +480,7 @@ async function apiTrash({ names }) {
       if (error) break;
     }
     let trashed = 0; // count what is really gone rather than trusting the exit code
-    for (const f of files) if (!(await exists(f))) { trashed++; delete mine[path.basename(f)]; }
+    for (const [i, f] of found.entries()) if (!(await exists(f.file))) { trashed++; delete mine[i][f.name]; }
     await saveState();
     return { trashed, failed: files.length - trashed, error };
   });
@@ -484,15 +593,15 @@ async function preview(src) {
 // Make every thumbnail of the opened folder in the background, so scrolling never waits.
 let warmed = '';
 function warmThumbs(files) {
-  const key = `${SRC}|${files.length}`;
+  const sel = selection(), key = `${sel}|${files.length}`;
   if (key === warmed) return;
   warmed = key;
   for (let i = mediaQueue.length - 1; i >= 0; i--) if (mediaQueue[i].prio === 2) mediaQueue.splice(i, 1)[0].rej(new Error('cancelled'));
-  const dir = SRC;
+  const paths = files.map((f) => find(f.key)?.file);
   (async () => {
     let i = 0;
     await Promise.all(Array.from({ length: HELPERS }, async () => {
-      while (i < files.length && SRC === dir) await thumbnail(path.join(dir, files[i++].name), 2).catch(() => {});
+      while (i < paths.length && selection() === sel) await thumbnail(paths[i++], 2).catch(() => {});
     }));
   })();
 }
@@ -656,12 +765,12 @@ function vMakeRoom(need) {
   return total + need <= VCACHE_MAX;
 }
 
-function vSetWanted(names) {
+function vSetWanted(keys) {
   if (!READ_AHEAD) return;
   // Keep priority order, but stop once READ_AHEAD_BYTES worth of files is wanted (the first always stays).
   vWanted = [];
   let bytes = 0;
-  for (const p of names.map((n) => safeJoin(SRC, n)).filter((p) => p && kindOf(p))) {
+  for (const p of keys.map((k) => find(k)?.file).filter((p) => p && kindOf(path.basename(p)))) {
     bytes += srcSizes.get(p) || 0;
     if (vWanted.length && bytes > READ_AHEAD_BYTES) break;
     vWanted.push(p);
@@ -755,28 +864,41 @@ async function apiState() {
   }));
   const base = { mac: IS_MAC, win: IS_WIN, base: config.base, baseOk: await isDir(config.base), mode: set.mode, tags,
     set: set.id, kind: set.kind, sets: config.sets.map(({ id, name }) => ({ id, name })), advance: config.advance !== false,
-    recent: state.recent, readAhead: READ_AHEAD, source: SRC };
-  if (!SRC || !(await isDir(SRC))) return { ...base, missing: true, files: [], assigned: {} };
-  const files = await listMedia(SRC, ONLY);
-  const mine = answers();
-  warmThumbs(files);
+    sort: config.sort || 'old', recent: state.recent, readAhead: READ_AHEAD };
+  const list = SOURCES, srcId = selection();
+  const lists = await Promise.all(list.map(async (s) => ((await isDir(s.dir)) ? listMedia(s.dir, s.only) : null)));
+  // Folders with the same name are told apart by their parent.
+  const label = (s) => { const n = path.basename(s.dir) || s.dir; return list.some((o) => o !== s && path.basename(o.dir) === n) ? `${path.basename(path.dirname(s.dir))}/${n}` : n; };
+  const sources = await Promise.all(list.map(async (s, i) => ({ id: s.id, path: s.dir, name: label(s), partial: !!s.only, missing: !lists[i], hidden: IS_MAC ? 0 : await countHeic(s.dir) })));
+  if (!lists.some(Boolean)) return { ...base, sources, missing: true, files: [], assigned: {} };
+  const files = list.flatMap((s, i) => (lists[i] || []).map((f) => ({ key: `${s.id}/${f.name}`, src: s.id, ...f })));
+  if (srcId === selection()) warmThumbs(files);
   // Only return tags for photos that are here; keep the rest (they may belong to a wider selection).
   const ids = new Set(set.tags.map((t) => t.id));
   const assigned = {};
-  for (const f of files) if (ids.has(mine[f.name])) assigned[f.name] = mine[f.name];
-  return { ...base, srcId: idOf(SRC), partial: !!ONLY, hidden: IS_MAC ? 0 : await countHeic(SRC), files, assigned, last: folder().last };
+  const mine = new Map(list.map((s) => [s.id, answers(s.dir)]));
+  for (const f of files) { const t = mine.get(f.src)[f.name]; if (ids.has(t)) assigned[f.key] = t; }
+  const before = list.length === 1 && folder(list[0].dir).last;
+  const last = state.last?.selection === srcId ? state.last.key : before ? `${list[0].id}/${before}` : null;
+  return { ...base, srcId, sources, files, assigned, last };
 }
 
 const POST = {
   '/api/pick': apiPick,
-  '/api/open': async ({ path: p, names }) => { await openSource(String(p || ''), Array.isArray(names) ? names.map(String) : null); return {}; },
+  '/api/drop': apiDrop,
+  '/api/open': async ({ sources }) => {
+    if (!Array.isArray(sources)) throw new Error('bad request');
+    await openSources(sources.map((s) => ({ dir: String(s?.path || ''), only: Array.isArray(s?.names) ? s.names.map(String) : null })));
+    return {};
+  },
   '/api/settings': async (b) => { await apiSettings(b); return {}; },
   '/api/transfer': async (b) => ({ results: await apiTransfer(b) }),
   '/api/trash': apiTrash,
-  '/api/tag': async ({ name, tag }) => {
-    if (!safeJoin(SRC, name) || (tag && !activeSet().tags.some((t) => t.id === tag))) throw new Error('bad tag');
-    const mine = answers();
-    if (tag) mine[name] = tag; else delete mine[name];
+  '/api/tag': async ({ key, tag }) => {
+    const f = find(key);
+    if (!f || (tag && !activeSet().tags.some((t) => t.id === tag))) throw new Error('bad tag');
+    const mine = answers(f.source.dir);
+    if (tag) mine[f.name] = tag; else delete mine[f.name];
     await saveState();
     return {};
   },
@@ -787,20 +909,33 @@ const POST = {
     return {};
   },
   '/api/advance': async ({ on }) => { config.advance = !!on; await saveConfig(); return {}; },
-  '/api/position': async ({ name }) => { folder().last = name || null; await saveState(); return {}; },
-  '/api/reveal': async ({ name }) => {
-    const file = safeJoin(SRC, name);
+  '/api/sort': async ({ sort }) => {
+    if (!['old', 'new', 'folder'].includes(sort)) throw new Error('bad sort');
+    config.sort = sort;
+    await saveConfig();
+    return {};
+  },
+  '/api/position': async ({ key }) => {
+    const f = find(key);
+    if (!f) throw new Error('bad name');
+    folder(f.source.dir).last = f.name;
+    state.last = { selection: selection(), key };
+    await saveState();
+    return {};
+  },
+  '/api/reveal': async ({ key }) => {
+    const file = find(key)?.file;
     if (!file || !(await exists(file))) throw new Error('檔案不存在');
     await revealFile(file);
     return {};
   },
-  '/api/transcode': async ({ name }) => {
-    const src = safeJoin(SRC, name);
+  '/api/transcode': async ({ key }) => {
+    const src = find(key)?.file;
     if (!src) throw new Error('bad name');
     await transcode(src);
-    return { url: `/transcoded?d=${idOf(SRC)}&name=${encodeURIComponent(name)}` };
+    return { url: `/transcoded?key=${encodeURIComponent(key)}` };
   },
-  '/api/prefetch': async ({ names }) => { vSetWanted(names || []); return vStatus(); },
+  '/api/prefetch': async ({ keys }) => { vSetWanted(keys || []); return vStatus(); },
 };
 
 // This server can move and trash files, so other websites open in the browser must not be able to call it:
@@ -814,7 +949,7 @@ const server = http.createServer(async (req, res) => {
     if (!allowed(req)) { res.writeHead(403); return res.end('forbidden'); }
     const url = new URL(req.url, 'http://localhost');
     const p = decodeURIComponent(url.pathname);
-    const name = url.searchParams.get('name');
+
 
     if (req.method === 'POST') {
       if (!Object.hasOwn(POST, p)) { res.writeHead(404); return res.end(); }
@@ -825,10 +960,9 @@ const server = http.createServer(async (req, res) => {
     if (p === '/api/progress') return sendJSON(res, 200, job || {});
 
     if (p === '/media' || p === '/preview' || p === '/thumb' || p === '/transcoded') {
-      const file = safeJoin(SRC, name);
-      if (!file) { res.writeHead(400); return res.end('bad name'); }
-      // A URL from the previously opened folder must not show a same-named photo of this one.
-      if (url.searchParams.get('d') !== idOf(SRC)) { res.writeHead(410); return res.end(); }
+      const f = find(url.searchParams.get('key'));
+      if (!f) { res.writeHead(410); return res.end(); } // not a photo of the folders open now
+      const { file, name } = f;
       if (p === '/transcoded') return sendFile(req, res, transcodedPath(file));
       try {
         if (p === '/thumb') {
@@ -867,7 +1001,7 @@ server.on('error', (e) => {
 });
 server.listen(PORT, '127.0.0.1', () => {
   console.log(`Photo Picker running at http://localhost:${PORT}`);
-  console.log(`  photos : ${SRC || '(choose in the browser)'}`);
+  console.log(`  photos : ${SOURCES.map((s) => s.dir).join(', ') || '(choose in the browser)'}`);
   console.log(`  folders: ${config.base}`);
   openBrowser();
 });

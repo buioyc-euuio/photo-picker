@@ -13,6 +13,8 @@
     <div class="seg" id="sets"></div>
     <nav id="filters"></nav>
     <div class="kinds" id="kinds"><button data-k="all">全部</button><button data-k="image">照片</button><button data-k="video">影片</button></div>
+    <div class="kinds" id="sorts" title="排序方式"><button data-s="old">舊 → 新</button><button data-s="new">新 → 舊</button><button data-s="folder">依資料夾</button></div>
+    <div id="sourceBox" hidden><div class="side-head"><span>來源資料夾</span></div><nav id="sources"></nav></div>
     <div class="side-head"><span>標籤</span><button class="link" id="editTags">編輯…</button></div>
     <nav id="tags"></nav>
     <div class="side-foot">
@@ -42,6 +44,7 @@
     <footer class="info">
       <span class="pill" id="pill" hidden></span>
       <span class="fname" id="fname"></span>
+      <span class="from" id="from" hidden></span>
       <span class="meta" id="meta"></span>
       <button id="reveal" hidden></button>
       <button id="trash" class="danger" hidden data-bin>移到垃圾桶</button>
@@ -75,6 +78,7 @@
   </dialog>
 
   <div class="veil" id="veil" hidden>請在系統視窗中選擇…<small>如果沒看到，可能在瀏覽器後面</small></div>
+  <div class="drop" id="drop" hidden><div>放開就能開始挑選<small>可以一次放多個資料夾，也可以放照片與影片</small></div></div>
   <div class="toast" id="toast" role="status"></div>
   <script src="app.js"></script>
 </body>

@@ -36,48 +36,98 @@ const has = (...p) => fs.existsSync(path.join(T, ...p));
   try {
     await new Promise((res, rej) => { server.stdout.on('data', (d) => /running at/.test(d) && res()); server.on('exit', (c) => rej(new Error(`server exited ${c}`))); });
     ok('blocks other websites', (await api('/api/open', { path: SRC }, { Origin: 'https://evil.example' })).http === 403);
-    await api('/api/open', { path: SRC });
+    const open = (...dirs) => api('/api/open', { sources: dirs.map((p) => ({ path: p })) });
+    await open(SRC);
     let s = await api('/api/state');
+    let id = s.sources[0].id;
+    const k = (n) => `${id}/${n}`;
     ok('lists photos, skips ._ files', s.files.length === fs.readdirSync(SRC).length - 1, s.files.length);
 
-    const url = (k, n) => `${B}/${k}?d=${s.srcId}&name=${encodeURIComponent(n)}`;
+    const url = (what, n) => `${B}/${what}?key=${encodeURIComponent(k(n))}`;
     if (WIN || MAC) {
-      for (const [k, max] of [['thumb', 360], ['preview', 2560]]) {
+      for (const [what, max] of [['thumb', 360], ['preview', 2560]]) {
         const t = Date.now();
-        const r = await fetch(url(k, path.basename(photo)));
+        const r = await fetch(url(what, path.basename(photo)));
         const b = Buffer.from(await r.arrayBuffer());
-        const dir = path.join(__dirname, '..', '.cache', k === 'thumb' ? 'thumbs' : 'previews');
+        const dir = path.join(__dirname, '..', '.cache', what === 'thumb' ? 'thumbs' : 'previews');
         const made = fs.existsSync(dir) && fs.readdirSync(dir).some((n) => fs.readFileSync(path.join(dir, n)).equals(b));
-        ok(`${k} made by the fast helper (${b.length} bytes, ${Date.now() - t} ms)`, r.status === 200 && b[0] === 0xff && made && (max > 1200 || b.length < fs.statSync(photo).size), [r.status, b.length, made]);
+        ok(`${what} made by the fast helper (${b.length} bytes, ${Date.now() - t} ms)`, r.status === 200 && b[0] === 0xff && made && (max > 1200 || b.length < fs.statSync(photo).size), [r.status, b.length, made]);
       }
     }
     const tag = (id, key, name) => ({ id, key, name, dir: '', color: '#112233' });
     ok('rejects a duplicate shortcut', (await api('/api/settings', { base: T, tags: [tag('a', 'd', 'x'), tag('b', 'd', 'y')] })).http === 400);
     ok('rejects a name that is a path', (await api('/api/settings', { base: T, tags: [tag('a', 'd', '../x')] })).http === 400);
     await api('/api/settings', { base: T, tags: [tag('k', 'k', 'keep'), tag('n', 'n', '新資料夾')] });
-    await api('/api/tag', { name: 'copy.jpg', tag: 'n' });
+    await api('/api/tag', { key: k('copy.jpg'), tag: 'n' });
     s = await api('/api/state');
-    ok('tagging moves nothing', s.assigned['copy.jpg'] === 'n' && !has('新資料夾'), s.assigned);
+    ok('tagging moves nothing', s.assigned[k('copy.jpg')] === 'n' && !has('新資料夾'), s.assigned);
 
-    let r = await api('/api/transfer', { mode: 'copy', plan: { n: ['copy.jpg'] } });
+    let r = await api('/api/transfer', { mode: 'copy', plan: { n: [k('copy.jpg')] } });
     ok('copy keeps the original', r.results?.[0].status === 'done' && read('新資料夾', 'copy.jpg') === 'data copy.jpg' && has('旅行 照片', 'copy.jpg'), r);
-    r = await api('/api/transfer', { mode: 'copy', plan: { n: ['copy.jpg'] } });
+    r = await api('/api/transfer', { mode: 'copy', plan: { n: [k('copy.jpg')] } });
     ok('copying again makes no duplicate', r.results?.[0].status === 'exists', r);
-    r = await api('/api/transfer', { mode: 'move', plan: { k: ['clash.jpg'] } });
+    r = await api('/api/transfer', { mode: 'move', plan: { k: [k('clash.jpg')] } });
     ok('never overwrites', read('keep', 'clash.jpg') === 'different' && read('keep', 'clash (2).jpg') === 'data clash.jpg' && !has('旅行 照片', 'clash.jpg'), r);
     const many = fs.readdirSync(SRC).filter((n) => /^p\d/.test(n));
-    r = await api('/api/transfer', { mode: 'move', plan: { k: many } });
+    r = await api('/api/transfer', { mode: 'move', plan: { k: many.map(k) } });
     const all = [...fs.readdirSync(path.join(T, 'keep')).map((n) => read('keep', n)), ...fs.readdirSync(SRC).map((n) => fs.readFileSync(path.join(SRC, n), 'utf8'))];
     ok('80 parallel moves with name clashes lose nothing', new Set(all.filter((x) => /^(src|old) /.test(x))).size === 120, r.results?.find((x) => x.error));
 
     if (WIN || MAC) {
-      ok('Trash refuses paths', (await api('/api/trash', { names: ['../keep/clash.jpg'] })).http === 400);
-      r = await api('/api/trash', { names: ['bin1.jpg', '刪除 我.jpg'] });
+      ok('Trash refuses paths', (await api('/api/trash', { keys: [k('../keep/clash.jpg')] })).http === 400);
+      r = await api('/api/trash', { keys: ['bin1.jpg', '刪除 我.jpg'].map(k) });
       ok('Trash removes both', r.trashed === 2 && !has('旅行 照片', 'bin1.jpg'), r);
       if (WIN) {
         const n = execFileSync('powershell.exe', ['-NoProfile', '-Command', "@((New-Object -ComObject Shell.Application).Namespace(10).Items() | Where-Object { $_.Path -and (Get-Content -LiteralPath $_.Path -Raw -ErrorAction SilentlyContinue) -like 'data*' }).Count"]).toString().trim();
         ok('both files are really in the Recycle Bin', +n >= 2, n);
       }
+    }
+
+    // Several folders at once, holding files with the same name.
+    const A = path.join(T, 'camera A', '旅行'), C = path.join(T, 'camera B', '旅行');
+    for (const [d, n, body] of [[A, 'IMG_1.jpg', 'from A'], [A, '20260102_000000.jpg', 'a2'], [C, 'IMG_1.jpg', 'from B'], [C, 'bin.jpg', 'data B']]) { fs.mkdirSync(d, { recursive: true }); fs.writeFileSync(path.join(d, n), body); }
+    // Smallest EXIF block that says "taken 2026-01-01 08:09:10".
+    const exif = Buffer.alloc(64);
+    exif.write('II*\0', 0, 'latin1'); exif.writeUInt32LE(8, 4);
+    exif.writeUInt16LE(1, 8); exif.writeUInt16LE(0x8769, 10); exif.writeUInt32LE(26, 18);
+    exif.writeUInt16LE(1, 26); exif.writeUInt16LE(0x9003, 28); exif.writeUInt32LE(44, 36);
+    exif.write('2026:01:01 08:09:10\0', 44, 'latin1');
+    fs.writeFileSync(path.join(A, 'exif.jpg'), Buffer.concat([Buffer.from('ffd8ffe1', 'hex'), Buffer.from('\0\x60Exif\0\0', 'latin1'), exif]));
+    await open(A, C, A);
+    s = await api('/api/state');
+    ok('two folders open together, a repeated one counts once', s.sources.length === 2 && s.files.length === 5, s.sources);
+    ok('same-named folders are told apart', s.sources.map((x) => x.name).join() === 'camera A/旅行,camera B/旅行', s.sources);
+    ok('capture time is read from the photo', s.files.find((f) => f.name === 'exif.jpg')?.time === +new Date(2026, 0, 1, 8, 9, 10));
+    const [ka, kb] = s.sources.map((x) => `${x.id}/IMG_1.jpg`);
+    const text = async (key) => (await fetch(`${B}/media?key=${encodeURIComponent(key)}`)).text();
+    ok('same-named photos are not mixed up', (await text(ka)) === 'from A' && (await text(kb)) === 'from B');
+    await api('/api/tag', { key: kb, tag: 'k' });
+    s = await api('/api/state');
+    ok('tagging one leaves the other alone', s.assigned[kb] === 'k' && !s.assigned[ka], s.assigned);
+    r = await api('/api/transfer', { mode: 'move', plan: { k: [ka, kb] } });
+    ok('moving both keeps both', ['IMG_1.jpg', 'IMG_1 (2).jpg'].map((n) => read('keep', n)).sort().join() === 'from A,from B' && !fs.existsSync(path.join(A, 'IMG_1.jpg')) && !fs.existsSync(path.join(C, 'IMG_1.jpg')), r);
+    ok('a photo of a closed folder is not served', (await fetch(url('media', 'copy.jpg'))).status === 410);
+
+    // Dropped folders and files: the page only knows names, the server must find the right places.
+    const D1 = path.join(T, '拖曳 一'), D2 = path.join(T, '拖曳 二');
+    for (const [d, n, body] of [[D1, 'd1.jpg', 'one'], [D2, 'd2.jpg', 'two!'], [D2, 'd3.jpg', 'three']]) { fs.mkdirSync(d, { recursive: true }); fs.writeFileSync(path.join(d, n), body); }
+    const drag = (...paths) => MAC && execFileSync('/usr/bin/osascript', ['-l', 'JavaScript', '-e', `ObjC.import('AppKit');
+      function run(a) { const pb = $.NSPasteboard.pasteboardWithName('Apple CFPasteboard drag'); pb.clearContents; pb.writeObjects($(a.map((p) => $.NSURL.fileURLWithPath(p)))); }`, ...paths], { stdio: 'ignore' });
+    const names = async () => (await api('/api/state')).files.map((f) => f.name).sort().join();
+    drag(D1, D2);
+    r = await api('/api/drop', { folders: [{ name: '拖曳 一', sample: ['d1.jpg'] }, { name: '拖曳 二', sample: ['d2.jpg', 'd3.jpg'] }] });
+    ok('dropping two folders opens both', r.paths?.join() === [D1, D2].join() && (await names()) === 'd1.jpg,d2.jpg,d3.jpg', r);
+    drag(D1, path.join(D2, 'd3.jpg'));
+    r = await api('/api/drop', { folders: [{ name: '拖曳 一', sample: ['d1.jpg'] }], files: [{ name: 'd3.jpg', size: 5 }] });
+    ok('dropping a folder and one photo', (await names()) === 'd1.jpg,d3.jpg', r);
+    r = await api('/api/drop', { folders: [{ name: '沒有這個資料夾', sample: [] }] });
+    ok('an unknown folder is refused and nothing changes', r.http === 400 && (await names()) === 'd1.jpg,d3.jpg', r);
+    if (WIN) {
+      fs.cpSync(D1, path.join(T, 'copy', '拖曳 一'), { recursive: true });
+      r = await api('/api/drop', { folders: [{ name: '拖曳 一', sample: ['d1.jpg'] }] });
+      ok('two identical folders: asks instead of guessing', r.http === 400 && /不只一個/.test(r.error), r);
+      const check = execFileSync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-STA', '-File', path.join(__dirname, '..', 'pick-folder.ps1'), '-CompileOnly']).toString().trim();
+      ok('Windows folder dialog supports several folders', check === 'ok', check);
     }
   } finally {
     server.kill();

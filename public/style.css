@@ -66,7 +66,8 @@ h1 { font-size: 15px; font-weight: 600; margin: 2px 8px 16px; }
 .th { position: relative; height: 96px; margin-bottom: 8px; border-radius: 8px; background: #f0f0f2; content-visibility: auto; contain-intrinsic-size: 126px 96px; }
 .th img, .th video { width: 100%; height: 100%; object-fit: cover; border-radius: 8px; display: block; }
 .th.cur { box-shadow: 0 0 0 2px #fff, 0 0 0 4px var(--accent); content-visibility: visible; }
-.th .v { position: absolute; left: 6px; bottom: 5px; color: #fff; font-size: 11px; text-shadow: 0 0 4px #000; }
+.th .src { position: absolute; left: 0; right: 0; bottom: 0; padding: 12px 7px 4px; border-radius: 0 0 8px 8px; color: #fff; font-size: 11px; line-height: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; background: linear-gradient(transparent, rgba(0, 0, 0, .62)); }
+.th .v { position: absolute; left: 6px; top: 5px; color: #fff; font-size: 11px; text-shadow: 0 0 4px #000; }
 .th .k { position: absolute; right: 5px; top: 5px; min-width: 20px; padding: 0 5px; line-height: 20px; border-radius: 10px; color: #fff; font-size: 11px; font-weight: 700; text-align: center; box-shadow: 0 0 0 1.5px #fff; }
 
 /* viewer */
@@ -77,9 +78,10 @@ h1 { font-size: 15px; font-weight: 600; margin: 2px 8px 16px; }
 .stage.zoom img { max-width: none; max-height: none; border-radius: 0; box-shadow: none; display: block; }
 .empty { text-align: center; color: var(--dim); max-width: 340px; }
 .empty b { display: block; color: var(--text); font-size: 17px; margin-bottom: 6px; }
-.info { display: flex; align-items: center; gap: 10px; min-height: 48px; padding: 0 16px; background: #fff; border-top: 1px solid var(--line); }
+.info { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; min-height: 48px; padding: 8px 16px; background: #fff; border-top: 1px solid var(--line); }
 .fname { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; user-select: text; }
-.meta { flex: 1; color: var(--dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
+.from { flex: none; max-width: 190px; padding: 1px 9px; border-radius: 10px; background: var(--hover); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.meta { flex: 1 0 200px; color: var(--dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
 .pill { color: #fff; font-weight: 600; font-size: 12px; border-radius: 10px; padding: 1px 10px; white-space: nowrap; }
 
 /* dialogs */
@@ -111,7 +113,10 @@ h2 { font-size: 17px; margin: 0 0 4px; }
 progress { width: 100%; margin-top: 12px; accent-color: var(--accent); }
 
 .veil { position: fixed; inset: 0; background: rgba(255, 255, 255, .8); display: grid; place-content: center; text-align: center; font-size: 17px; font-weight: 500; z-index: 5; }
-.veil small { font-size: 13px; font-weight: 400; color: var(--dim); }
+.drop { position: fixed; inset: 0; padding: 14px; background: rgba(255, 255, 255, .86); z-index: 6; pointer-events: none; }
+.drop div { height: 100%; display: grid; place-content: center; text-align: center; font-size: 20px; font-weight: 600; color: var(--accent); border: 2px dashed var(--accent); border-radius: 14px; background: rgba(0, 113, 227, .05); }
+.drop small { margin-top: 4px; }
+.drop small, .veil small { font-size: 13px; font-weight: 400; color: var(--dim); }
 .toast { position: fixed; left: 50%; bottom: 68px; transform: translate(-50%, 8px); background: rgba(29, 29, 31, .92); color: #fff; padding: 9px 16px; border-radius: 10px; opacity: 0; transition: .18s; pointer-events: none; max-width: 80vw; }
 .toast.show { opacity: 1; transform: translate(-50%, 0); }
 .toast.err { background: var(--red); }

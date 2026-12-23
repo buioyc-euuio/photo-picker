@@ -8,7 +8,8 @@ const dayOf = (t) => { const d = new Date(t); return `${d.getFullYear()}-${pad(d
 const timeOf = (t) => { const d = new Date(t); return `${pad(d.getHours())}:${pad(d.getMinutes())}`; };
 const baseName = (p) => (p || '').split(/[/\\]/).filter(Boolean).pop() || p;
 
-let S = { tags: [], files: [], assigned: {} }; // last state from the server
+let S = { tags: [], files: [], assigned: {}, sources: [] }; // last state from the server
+let from = '';        // id of the source folder shown alone, '' = all of them
 let view = [];        // files shown in the strip
 let cells = [];       // strip elements, parallel to `view`
 let cur = -1;
@@ -23,11 +24,19 @@ async function api(url, body) {
   if (!r.ok) throw new Error(j.error || r.statusText);
   return j;
 }
-const fileUrl = (kind, f) => `/${kind}?d=${S.srcId}&t=${f.time}-${f.size}&name=${encodeURIComponent(f.name)}`;
+// f.key identifies a photo ("<folder id>/<name>"); f.name is only for showing, two folders can share it.
+const fileUrl = (kind, f) => `/${kind}?t=${f.time}-${f.size}&key=${encodeURIComponent(f.key)}`;
+const sourceOf = (f) => S.sources.find((s) => s.id === f.src);
+const ORDER = {
+  old: (a, b) => a.time - b.time || a.name.localeCompare(b.name, 'en') || a.key.localeCompare(b.key),
+  new: (a, b) => ORDER.old(b, a),
+  folder: (a, b) => S.sources.findIndex((s) => s.id === a.src) - S.sources.findIndex((s) => s.id === b.src) || ORDER.old(a, b),
+};
+const order = () => (S.sort === 'folder' && S.sources.length < 2 ? ORDER.old : ORDER[S.sort] || ORDER.old);
 const tagById = (id) => S.tags.find((t) => t.id === id);
-const tagOf = (f) => f && tagById(S.assigned[f.name]);
-const namesOf = (id) => S.files.filter((f) => S.assigned[f.name] === id).map((f) => f.name);
-const openTag = () => S.tags.find((t) => t.path.toLowerCase() === (S.source || '').toLowerCase()); // the tag whose folder is being browsed
+const tagOf = (f) => f && tagById(S.assigned[f.key]);
+const keysOf = (id) => S.files.filter((f) => S.assigned[f.key] === id).map((f) => f.key);
+const openTag = () => S.sources.length === 1 && S.tags.find((t) => t.path.toLowerCase() === S.sources[0].path.toLowerCase()); // the tag whose folder is being browsed
 
 let toastTimer = 0;
 function toast(msg, err) {
@@ -51,28 +60,34 @@ async function load() {
     return b;
   }));
   if (filter !== 'all' && filter !== 'none' && !tagById(filter)) filter = 'all';
-  if (oldSrc !== S.srcId) { filter = 'all'; images.clear(); }
+  if (oldSrc !== S.srcId) { filter = 'all'; from = ''; images.clear(); }
+  S.files.sort(order());
   $('pickFiles').hidden = !S.mac && !S.win;
   BIN = S.win ? '資源回收筒' : '垃圾桶';
   $('delKey').textContent = S.mac ? '⌫' : 'Del';
   for (const e of document.querySelectorAll('[data-bin]')) e.textContent = `移到${BIN}`;
   $('reveal').textContent = S.mac ? '在 Finder 中顯示' : '在檔案總管中顯示';
-  $('srcName').textContent = S.missing ? '' : baseName(S.source);
-  $('srcName').title = S.source || '';
-  $('srcInfo').textContent = S.missing ? '' : `${S.files.length} 個項目${S.partial ? '（已選範圍）' : ''}${S.hidden ? `，另有 ${S.hidden} 張 HEIC 只能在 Mac 上看` : ''}`;
+  const many = S.sources.length > 1, hidden = S.sources.reduce((n, s) => n + s.hidden, 0), gone = S.sources.filter((s) => s.missing);
+  $('srcName').textContent = S.missing ? '' : many ? `${S.sources.length} 個資料夾` : S.sources[0].name;
+  $('srcName').title = S.sources.map((s) => s.path).join('\n');
+  $('srcInfo').textContent = S.missing ? '' : `${S.files.length} 個項目${S.sources.some((s) => s.partial) ? '（已選範圍）' : ''}${hidden ? `，另有 ${hidden} 張 HEIC 只能在 Mac 上看` : ''}${gone.length ? `，找不到「${gone.map((s) => s.name).join('、')}」` : ''}`;
   $('back').hidden = !(openTag() && back);
-  build(oldSrc === S.srcId && old ? old.name : S.last, old);
+  build(oldSrc === S.srcId && old ? old.key : S.last, old);
 }
 
 function build(keep, near) {
   for (const b of $('kinds').children) b.classList.toggle('on', b.dataset.k === kind);
-  view = S.files.filter((f) => kind === 'all' || f.kind === kind).filter((f) => filter === 'all' || (filter === 'none' ? !S.assigned[f.name] : S.assigned[f.name] === filter));
+  const many = S.sources.length > 1, grouped = many && S.sort === 'folder';
+  for (const b of $('sorts').children) { b.classList.toggle('on', b.dataset.s === S.sort || (!many && S.sort === 'folder' && b.dataset.s === 'old')); b.hidden = b.dataset.s === 'folder' && !many; }
+  view = S.files.filter((f) => (kind === 'all' || f.kind === kind) && (!from || f.src === from))
+    .filter((f) => filter === 'all' || (filter === 'none' ? !S.assigned[f.key] : S.assigned[f.key] === filter));
   const frag = document.createDocumentFragment();
-  let day = '';
+  let day = '', src = '';
   cells = view.map((f, i) => {
+    if (grouped && f.src !== src) { src = f.src; day = ''; frag.append(el('div', 'day', `📁 ${sourceOf(f).name}`)); }
     if (dayOf(f.time) !== day) frag.append(el('div', 'day', (day = dayOf(f.time))));
     const c = el('div', 'th');
-    c.title = f.name;
+    c.title = many ? `${f.name}\n${sourceOf(f).path}` : f.name;
     const img = el('img');
     img.loading = 'lazy';
     img.alt = '';
@@ -86,6 +101,7 @@ function build(keep, near) {
       img.replaceWith(v);
     };
     c.append(img);
+    if (many) c.append(el('span', 'src', sourceOf(f).name));
     if (f.kind === 'video') c.append(el('span', 'v', '▶'));
     c.onclick = () => go(i);
     frag.append(c);
@@ -93,8 +109,8 @@ function build(keep, near) {
     return c;
   });
   $('strip').replaceChildren(frag);
-  let i = view.findIndex((f) => f.name === keep);
-  if (i < 0 && near) i = view.findIndex((f) => f.time >= near.time); // current photo is gone: next one in time
+  let i = view.findIndex((f) => f.key === keep);
+  if (i < 0 && near) i = view.findIndex((f) => order()(f, near) >= 0); // current photo is gone: the next one
   if (i < 0 && near) i = view.length - 1;
   cur = -1;
   renderSide();
@@ -115,21 +131,31 @@ function sideItem(id, name, n, tag) {
   d.append(el('span', 'nm', name));
   if (tag) d.append(el('kbd', '', keyLabel(tag.key)));
   d.append(el('span', 'n', n));
-  d.onclick = () => { filter = id; build(view[cur]?.name, view[cur]); };
+  d.onclick = () => { filter = id; build(view[cur]?.key, view[cur]); };
+  return d;
+}
+function sourceItem(s, n) {
+  const d = el('div', `item${from === s.id ? ' on' : ''}`);
+  d.title = s.path;
+  d.append(el('span', '', '📁'), el('span', 'nm', s.name), el('span', 'n', s.missing ? '找不到' : n));
+  d.onclick = () => { from = from === s.id ? '' : s.id; build(view[cur]?.key, view[cur]); }; // click again: all folders
   return d;
 }
 function renderSide() {
   const tagged = Object.keys(S.assigned).length;
-  const shown = S.files.filter((f) => kind === 'all' || f.kind === kind);
-  $('filters').replaceChildren(sideItem('all', '全部', shown.length), sideItem('none', '未標記', shown.filter((f) => !S.assigned[f.name]).length));
+  const ofKind = S.files.filter((f) => kind === 'all' || f.kind === kind);
+  const shown = ofKind.filter((f) => !from || f.src === from);
+  $('sourceBox').hidden = S.sources.length < 2;
+  $('sources').replaceChildren(...S.sources.map((s) => sourceItem(s, ofKind.filter((f) => f.src === s.id).length)));
+  $('filters').replaceChildren(sideItem('all', '全部', shown.length), sideItem('none', '未標記', shown.filter((f) => !S.assigned[f.key]).length));
   $('tags').replaceChildren(...S.tags.flatMap((t) => {
-    const out = [sideItem(t.id, t.name, namesOf(t.id).length, t)];
+    const out = [sideItem(t.id, t.name, shown.filter((f) => S.assigned[f.key] === t.id).length, t)];
     if (t.count) {
       const b = el('button', 'link dest', `📁 資料夾裡有 ${t.count}`);
       b.title = `瀏覽 ${t.path}`;
       b.onclick = guard(async () => {
-        if (!openTag() && !S.missing) back = { path: S.source, names: S.partial ? S.files.map((f) => f.name) : null };
-        await api('/api/open', { path: t.path });
+        if (!openTag() && !S.missing) back = { sources: S.sources.map((s) => ({ path: s.path, names: s.partial ? S.files.filter((f) => f.src === s.id).map((f) => f.name) : null })) };
+        await api('/api/open', { sources: [{ path: t.path }] });
         await load();
       });
       out.push(b);
@@ -138,29 +164,28 @@ function renderSide() {
   }));
   $('apply').disabled = !tagged;
   $('apply').textContent = tagged ? `開始整理 ${tagged} 張` : '開始整理';
-  const n = bulkNames().length;
+  const n = bulkKeys().length;
   $('bulkTrash').hidden = !n;
   $('bulkTrash').textContent = `這 ${n} 張移到${BIN}`;
 }
-// Bulk trash is offered only where the set is unambiguous: one tag, or everything in a tag's folder.
-function bulkNames() {
-  if (tagById(filter)) return namesOf(filter);
-  return openTag() && filter === 'all' && kind === 'all' ? S.files.map((f) => f.name) : [];
+// Bulk trash is offered only for one tag, or everything in a tag's folder: exactly the photos in the strip.
+function bulkKeys() {
+  return tagById(filter) || (openTag() && filter === 'all' && kind === 'all') ? view.map((f) => f.key) : [];
 }
 
 // ================= viewer =================
-const images = new Map(); // name -> preloaded <img>
+const images = new Map(); // key -> preloaded <img>
 function image(f) {
-  let img = images.get(f.name);
-  if (!img) { img = new Image(); img.decoding = 'async'; img.alt = f.name; img.src = fileUrl('preview', f); images.set(f.name, img); }
+  let img = images.get(f.key);
+  if (!img) { img = new Image(); img.decoding = 'async'; img.alt = f.name; img.src = fileUrl('preview', f); images.set(f.key, img); }
   return img;
 }
 function preload() {
   const near = [0, 1, 2, 3, -1, 4, 5, 6, -2, 7, 8, 9, 10, 11, 12, -3, -4].map((d) => view[cur + d]).filter((f) => f && f.kind === 'image');
-  const keep = new Set(near.map((f) => f.name));
+  const keep = new Set(near.map((f) => f.key));
   for (const [n, img] of images) if (!keep.has(n)) { img.removeAttribute('src'); images.delete(n); }
   near.forEach(image);
-  if (S.readAhead) api('/api/prefetch', { names: view.slice(cur, cur + 40).map((f) => f.name) }).catch(() => {});
+  if (S.readAhead) api('/api/prefetch', { keys: view.slice(cur, cur + 40).map((f) => f.key) }).catch(() => {});
 }
 // Photos appear in three steps: thumbnail (already loaded) → 2560 px preview → original once you pause,
 // so holding ↓ stays smooth and a photo you look at is always full quality.
@@ -218,9 +243,9 @@ function stopVideo() {
 }
 function showEmpty() {
   stopVideo();
-  if (S.missing) message(S.source ? '找不到上次的資料夾' : '選擇要整理的照片', S.source ? '硬碟可能沒接上。接上後按 ↻，或重新選擇。' : '按上方的「選擇資料夾…」，或用「選擇照片…」挑一段範圍。');
+  if (S.missing) message(S.sources.length ? '找不到上次的資料夾' : '選擇要整理的照片', S.sources.length ? '硬碟可能沒接上。接上後按 ↻，或重新選擇。' : `從${S.win ? '檔案總管' : ' Finder '}把一個或多個資料夾拖進來，或按上方的「選擇資料夾…」。`);
   else message('這裡沒有照片', filter === 'all' ? '這個資料夾沒有照片或影片。' : '左側點「全部」可以回到所有照片。');
-  for (const id of ['pill', 'reveal', 'trash']) $(id).hidden = true;
+  for (const id of ['pill', 'from', 'reveal', 'trash']) $(id).hidden = true;
   $('fname').textContent = $('meta').textContent = '';
 }
 function showVideo(f) {
@@ -233,7 +258,7 @@ function showVideo(f) {
     fell = true;
     message('正在轉換影片…', '瀏覽器不支援這個格式，只有第一次需要等待。');
     try {
-      const { url } = await api('/api/transcode', { name: f.name });
+      const { url } = await api('/api/transcode', { key: f.key });
       if (view[cur] !== f) return;
       v.src = url;
       $('stage').replaceChildren(v);
@@ -256,6 +281,9 @@ function renderInfo() {
   const f = view[cur];
   renderPill();
   $('fname').textContent = f.name;
+  $('from').hidden = S.sources.length < 2;
+  $('from').textContent = `📁 ${sourceOf(f).name}`;
+  $('from').title = sourceOf(f).path;
   $('meta').textContent = `${dayOf(f.time)} ${timeOf(f.time)} · ${fmtSize(f.size)} · ${cur + 1} / ${view.length}`;
   $('reveal').hidden = false;
   $('trash').hidden = !S.mac && !S.win;
@@ -278,7 +306,7 @@ function go(i, repeat) {
   clearTimeout(slow);
   slow = setTimeout(preload, repeat ? 150 : 0); // don't thrash while a key is held down
   clearTimeout(posTimer);
-  posTimer = setTimeout(() => api('/api/position', { name: f.name }).catch(() => {}), 600);
+  posTimer = setTimeout(() => api('/api/position', { key: f.key }).catch(() => {}), 600);
 }
 
 // ================= tagging =================
@@ -286,12 +314,12 @@ const setTag = guard(async (tag) => {
   const f = view[cur];
   if (!f) return;
   const next = () => { if (tag && S.advance) go(cur + 1); };
-  if ((S.assigned[f.name] || null) === tag) return next();
-  const before = S.assigned[f.name];
-  const put = (id) => { if (id) S.assigned[f.name] = id; else delete S.assigned[f.name]; paint(f); renderSide(); renderPill(); };
+  if ((S.assigned[f.key] || null) === tag) return next();
+  const before = S.assigned[f.key];
+  const put = (id) => { if (id) S.assigned[f.key] = id; else delete S.assigned[f.key]; paint(f); renderSide(); renderPill(); };
   put(tag);
   next();
-  try { await api('/api/tag', { name: f.name, tag }); } catch (e) { put(before); throw e; }
+  try { await api('/api/tag', { key: f.key, tag }); } catch (e) { put(before); throw e; }
 });
 
 // ================= confirm dialog (transfer + trash) =================
@@ -331,7 +359,7 @@ $('confirm').addEventListener('cancel', (e) => { if (busy) e.preventDefault(); }
 
 function askTransfer() {
   const plan = {};
-  for (const t of S.tags) { const n = namesOf(t.id); if (n.length) plan[t.id] = n; }
+  for (const t of S.tags) { const n = keysOf(t.id); if (n.length) plan[t.id] = n; }
   const total = Object.values(plan).flat().length;
   if (!total) return;
   $('cList').replaceChildren(...S.tags.filter((t) => plan[t.id]).map((t) => {
@@ -356,15 +384,16 @@ function askTransfer() {
   });
 }
 
-function askTrash(names) {
-  if (!names.length || !(S.mac || S.win)) return;
+function askTrash(keys) {
+  const one = keys.length === 1 && S.files.find((f) => f.key === keys[0]);
+  if (!keys.length || !(S.mac || S.win)) return;
   $('cList').replaceChildren();
   ask({
-    title: names.length === 1 ? `把這張移到${BIN}？` : `把 ${names.length} 張移到${BIN}？`, red: true,
+    title: one ? `把這張移到${BIN}？` : `把 ${keys.length} 張移到${BIN}？`, red: true,
     yes: () => `移到${BIN}`,
-    render: () => `${names.length === 1 ? `${names[0]}。` : ''}清空${BIN}之前，都可以從${BIN}放回原處。`,
+    render: () => `${one ? `${one.name}${S.sources.length > 1 ? `（${sourceOf(one).name}）` : ''}。` : ''}清空${BIN}之前，都可以從${BIN}放回原處。`,
     run: async () => {
-      const r = await api('/api/trash', { names });
+      const r = await api('/api/trash', { keys });
       if (r.failed) toast(`${r.trashed} 張已移到${BIN}，${r.failed} 張失敗${r.error ? `：${r.error}` : ''}`, true);
       else toast(`${r.trashed} 張已移到${BIN}`);
     },
@@ -434,12 +463,52 @@ $('back').onclick = guard(async () => { await api('/api/open', back); back = nul
 $('reload').onclick = guard(async () => { await load(); toast('已重新讀取'); });
 for (const f of document.forms) f.onsubmit = (e) => e.preventDefault(); // Enter in a text field must not close a dialog
 $('editTags').onclick = openSettings;
-for (const b of $('kinds').children) b.onclick = () => { kind = b.dataset.k; build(view[cur]?.name, view[cur]); };
+for (const b of $('kinds').children) b.onclick = () => { kind = b.dataset.k; build(view[cur]?.key, view[cur]); };
+for (const b of $('sorts').children) b.onclick = guard(async () => {
+  S.sort = b.dataset.s;
+  S.files.sort(order());
+  build(view[cur]?.key, view[cur]);
+  await api('/api/sort', { sort: S.sort });
+});
 $('advance').onchange = guard(async () => { S.advance = $('advance').checked; await api('/api/advance', { on: S.advance }); });
 $('apply').onclick = askTransfer;
-$('bulkTrash').onclick = () => askTrash(bulkNames());
-$('trash').onclick = () => view[cur] && askTrash([view[cur].name]);
-$('reveal').onclick = guard(async () => { await api('/api/reveal', { name: view[cur].name }); });
+$('bulkTrash').onclick = () => askTrash(bulkKeys());
+$('trash').onclick = () => view[cur] && askTrash([view[cur].key]);
+$('reveal').onclick = guard(async () => { await api('/api/reveal', { key: view[cur].key }); });
+
+// ================= drag and drop =================
+// Dropping only chooses what to browse: no file is moved. The server works out the real paths.
+const hasFiles = (e) => [...(e.dataTransfer?.types || [])].includes('Files');
+const canDrop = () => !document.querySelector('dialog[open]') && $('veil').hidden;
+let dropTimer = 0;
+const hideDrop = () => { clearTimeout(dropTimer); $('drop').hidden = true; };
+addEventListener('dragstart', (e) => e.preventDefault()); // our own thumbnails are not something to drop
+addEventListener('dragover', (e) => {
+  if (!hasFiles(e)) return;
+  e.preventDefault(); // without this the browser would open the file and leave the app
+  e.dataTransfer.dropEffect = canDrop() ? 'copy' : 'none';
+  if (!canDrop()) return;
+  $('drop').hidden = false;
+  clearTimeout(dropTimer);
+  dropTimer = setTimeout(hideDrop, 600); // dragover repeats while the pointer is inside; silence means it left
+});
+addEventListener('drop', guard(async (e) => {
+  if (!hasFiles(e)) return;
+  e.preventDefault();
+  hideDrop();
+  if (!canDrop()) return;
+  // The lists are emptied as soon as this handler waits, so read them first.
+  const items = [...e.dataTransfer.items].filter((i) => i.kind === 'file').map((i) => ({ entry: i.webkitGetAsEntry?.(), file: i.getAsFile() }));
+  const inside = (dir) => new Promise((res) => dir.createReader().readEntries((l) => res(l.map((x) => x.name)), () => res([])));
+  const folders = await Promise.all(items.filter((i) => i.entry?.isDirectory).map(async ({ entry }) => ({ name: entry.name, sample: S.mac ? [] : (await inside(entry)).slice(0, 40) })));
+  const files = items.filter((i) => i.file && !i.entry?.isDirectory).map(({ file }) => ({ name: file.name, size: file.size }));
+  if (!folders.length && !files.length) throw new Error('請拖曳資料夾或照片');
+  toast('正在打開…');
+  await api('/api/drop', { folders, files });
+  back = null;
+  await load();
+  toast(`已選擇${S.sources.length > 1 ? ` ${S.sources.length} 個資料夾` : `「${S.sources[0].name}」`}，共 ${S.files.length} 個項目`);
+}));
 
 // ================= keyboard =================
 // Letters are read from the physical key, so shortcuts also work while a Chinese input method is on.
@@ -473,7 +542,7 @@ window.addEventListener('keydown', (ev) => {
   else if (ev.key === 'End') go(view.length - 1);
   else if (ev.key === 'ArrowLeft') setTag(null);
   else if (ev.key === ' ') { if (video) (video.paused ? video.play().catch(() => {}) : video.pause()); else toggleZoom(); }
-  else if (ev.key === 'Backspace' || ev.key === 'Delete') { if (!ev.repeat && view[cur]) askTrash([view[cur].name]); }
+  else if (ev.key === 'Backspace' || ev.key === 'Delete') { if (!ev.repeat && view[cur]) askTrash([view[cur].key]); }
   else if (tag) { if (!ev.repeat) setTag(tag.id); }
   else return;
   ev.preventDefault(); ev.stopPropagation();

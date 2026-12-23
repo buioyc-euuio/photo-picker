@@ -13,6 +13,7 @@ let view = [];        // files shown in the strip
 let cells = [];       // strip elements, parallel to `view`
 let cur = -1;
 let filter = 'all';   // 'all' | 'none' | tag id
+let BIN = '垃圾桶';
 let kind = 'all';     // 'all' | 'image' | 'video'
 let back = null;      // where "返回" goes after opening a tag folder
 
@@ -51,11 +52,14 @@ async function load() {
   }));
   if (filter !== 'all' && filter !== 'none' && !tagById(filter)) filter = 'all';
   if (oldSrc !== S.srcId) { filter = 'all'; images.clear(); }
-  $('pickFiles').hidden = !S.mac;
+  $('pickFiles').hidden = !S.mac && !S.win;
+  BIN = S.win ? '資源回收筒' : '垃圾桶';
+  $('delKey').textContent = S.mac ? '⌫' : 'Del';
+  for (const e of document.querySelectorAll('[data-bin]')) e.textContent = `移到${BIN}`;
   $('reveal').textContent = S.mac ? '在 Finder 中顯示' : '在檔案總管中顯示';
   $('srcName').textContent = S.missing ? '' : baseName(S.source);
   $('srcName').title = S.source || '';
-  $('srcInfo').textContent = S.missing ? '' : `${S.files.length} 個項目${S.partial ? '（已選範圍）' : ''}`;
+  $('srcInfo').textContent = S.missing ? '' : `${S.files.length} 個項目${S.partial ? '（已選範圍）' : ''}${S.hidden ? `，另有 ${S.hidden} 張 HEIC 只能在 Mac 上看` : ''}`;
   $('back').hidden = !(openTag() && back);
   build(oldSrc === S.srcId && old ? old.name : S.last, old);
 }
@@ -73,6 +77,14 @@ function build(keep, near) {
     img.loading = 'lazy';
     img.alt = '';
     img.src = fileUrl('thumb', f);
+    img.onerror = () => { // no tool on this computer could read it: let the browser draw the video's first frame
+      if (f.kind !== 'video') return;
+      const v = el('video');
+      v.muted = true;
+      v.preload = 'metadata';
+      v.src = `${fileUrl('media', f)}#t=0.5`;
+      img.replaceWith(v);
+    };
     c.append(img);
     if (f.kind === 'video') c.append(el('span', 'v', '▶'));
     c.onclick = () => go(i);
@@ -128,7 +140,7 @@ function renderSide() {
   $('apply').textContent = tagged ? `開始整理 ${tagged} 張` : '開始整理';
   const n = bulkNames().length;
   $('bulkTrash').hidden = !n;
-  $('bulkTrash').textContent = `這 ${n} 張移到垃圾桶`;
+  $('bulkTrash').textContent = `這 ${n} 張移到${BIN}`;
 }
 // Bulk trash is offered only where the set is unambiguous: one tag, or everything in a tag's folder.
 function bulkNames() {
@@ -162,7 +174,7 @@ function showImage(f) {
   if (img.complete && img.naturalWidth) stage.replaceChildren(img);
   else {
     const small = cells[cur].querySelector('img');
-    if (small.complete && small.naturalWidth) {
+    if (small && small.complete && small.naturalWidth) {
       const tmp = el('img', 'soft');
       tmp.src = small.src;
       const box = Math.min((stage.clientWidth - 40) / small.naturalWidth, (stage.clientHeight - 40) / small.naturalHeight);
@@ -225,7 +237,7 @@ function showVideo(f) {
       if (view[cur] !== f) return;
       v.src = url;
       $('stage').replaceChildren(v);
-    } catch { if (view[cur] === f) message('無法播放這部影片', f.name); }
+    } catch { if (view[cur] === f) message('無法播放這部影片', S.win ? `${f.name}。安裝 ffmpeg 後就能播放：在終端機執行 winget install ffmpeg，再重新啟動。` : f.name); }
   };
   v.onloadedmetadata = () => {
     if (!v.videoWidth) return fallback();
@@ -246,7 +258,7 @@ function renderInfo() {
   $('fname').textContent = f.name;
   $('meta').textContent = `${dayOf(f.time)} ${timeOf(f.time)} · ${fmtSize(f.size)} · ${cur + 1} / ${view.length}`;
   $('reveal').hidden = false;
-  $('trash').hidden = !S.mac;
+  $('trash').hidden = !S.mac && !S.win;
 }
 let slow = 0, posTimer = 0;
 function go(i, repeat) {
@@ -345,16 +357,16 @@ function askTransfer() {
 }
 
 function askTrash(names) {
-  if (!names.length || !S.mac) return;
+  if (!names.length || !(S.mac || S.win)) return;
   $('cList').replaceChildren();
   ask({
-    title: names.length === 1 ? '把這張移到垃圾桶？' : `把 ${names.length} 張移到垃圾桶？`, red: true,
-    yes: () => '移到垃圾桶',
-    render: () => `${names.length === 1 ? `${names[0]}。` : ''}清空垃圾桶之前，都可以從 Mac 的垃圾桶放回原處。`,
+    title: names.length === 1 ? `把這張移到${BIN}？` : `把 ${names.length} 張移到${BIN}？`, red: true,
+    yes: () => `移到${BIN}`,
+    render: () => `${names.length === 1 ? `${names[0]}。` : ''}清空${BIN}之前，都可以從${BIN}放回原處。`,
     run: async () => {
       const r = await api('/api/trash', { names });
-      if (r.failed) toast(`${r.trashed} 張已移到垃圾桶，${r.failed} 張失敗${r.error ? `：${r.error}` : ''}`, true);
-      else toast(`${r.trashed} 張已移到垃圾桶`);
+      if (r.failed) toast(`${r.trashed} 張已移到${BIN}，${r.failed} 張失敗${r.error ? `：${r.error}` : ''}`, true);
+      else toast(`${r.trashed} 張已移到${BIN}`);
     },
   });
 }

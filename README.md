@@ -6,13 +6,22 @@
 
 ## 一、使用指引
 
-### 1. 啟動
-先安裝 [Node.js](https://nodejs.org)（18 以上）。
-- **Mac**：雙擊 `start.command`，會自動開啟瀏覽器。
-  - 如果 macOS 說無法打開或沒有權限，在「終端機」進入此資料夾後執行 `bash start.command`。
-  - 第一次讀取外接硬碟時，macOS 會詢問是否允許「終端機」取用，請按「允許」。
-- **Windows**：雙擊 `start.bat`，另外需要 ffmpeg。「選擇照片…」與「移到垃圾桶」目前只支援 Mac。
-- 終端機視窗要保持開著；關掉就結束程式。
+### 1. 下載與啟動（Mac 與 Windows）
+1. 安裝 [Node.js](https://nodejs.org) 的 LTS 版（18 以上）。
+2. 到 [最新版本](https://github.com/buioyc-euuio/photo-picker/releases/latest) 下載 **Source code (zip)**，解壓縮到任何位置。
+3. 啟動，瀏覽器會自動打開：
+   - **Mac**：雙擊 `start.command`。第一次如果被 macOS 擋下，打開「終端機」，輸入 `bash` 和一個空格，把 `start.command` 拖進視窗，按 Enter。
+   - **Windows**：雙擊 `start.bat`。如果出現「Windows 已保護您的電腦」，按「其他資訊」→「仍要執行」。
+4. 使用時保持黑色視窗（終端機）開著，關掉就會結束。
+
+第一次讀取外接硬碟時，macOS 會詢問是否允許「終端機」取用，請按「允許」。
+更新到新版：下載新的 zip，把舊資料夾裡的 `config.json` 和 `state.json` 複製過去，設定和標記就會保留。
+
+| 兩邊的差異 | Mac | Windows |
+|---|---|---|
+| HEIC 照片 | 可以看 | 不支援，畫面會顯示有幾張沒列出 |
+| 刪除 | 垃圾桶 | 資源回收筒；隨身碟等沒有回收筒的磁碟會拒絕刪除，避免永久刪除 |
+| ffmpeg | 不需要 | 不一定需要；只有瀏覽器不能播放的影片才會用到（`winget install ffmpeg`） |
 
 ### 2. 選擇照片
 - **選擇資料夾…**：用 Finder 選一整個資料夾。
@@ -36,7 +45,7 @@
 | ← | 取消標籤 |
 | 空白鍵 | 影片播放 / 暫停；照片放大到實際像素，檢查清晰度 |
 | ⇧← / ⇧→ | 影片倒退 / 快轉 3 秒 |
-| ⌫ | 把目前這張移到垃圾桶（會先詢問） |
+| ⌫（Windows：Delete） | 把目前這張移到垃圾桶（會先詢問） |
 
 「標記後跳到下一張」可在左下角關閉。快速鍵看的是鍵盤位置，中文輸入法開著也能用。
 
@@ -64,7 +73,9 @@
 | Mac 縮圖與預覽 | `mac-media.js`：常駐的 `osascript` 程序，直接呼叫 ImageIO / AVFoundation；失敗時改用 `sips` / `qlmanage` |
 | Mac 選檔、垃圾桶 | `osascript`（choose folder / choose file）、`/usr/bin/trash` |
 | 影片轉檔備援 | Mac：ffmpeg 或內建 `avconvert`；Windows：ffmpeg |
-| Windows 選資料夾 | `pick-folder.ps1`（常駐 PowerShell） |
+| Windows 縮圖與預覽 | `win-media.ps1`：常駐 PowerShell，使用內建的 WIC 與檔案總管縮圖；失敗時改用 ffmpeg，再不行由瀏覽器直接顯示 |
+| Windows 選檔、資源回收筒 | `pick-folder.ps1`（資料夾）、`win-helper.ps1`（照片、資源回收筒） |
+| 自動測試 | `npm test`；每次上傳時 GitHub Actions 會在 Mac 與 Windows 各跑一次 |
 
 ### 檔案結構
 ```
@@ -73,7 +84,11 @@ photo-picker/
 ├─ mac-media.js       Mac 縮圖與預覽程序
 ├─ start.command      啟動（Mac）
 ├─ start.bat          啟動（Windows）
+├─ win-media.ps1      Windows 縮圖與預覽程序
+├─ win-helper.ps1     Windows 選照片與資源回收筒
 ├─ pick-folder.ps1    Windows 選擇資料夾視窗
+├─ test/run.js        自動測試（只用臨時產生的檔案）
+├─ .github/workflows/ GitHub 上的自動測試設定
 ├─ public/            index.html、style.css、app.js
 ├─ package.json       版本號（沒有任何相依套件）
 ├─ config.json        標籤、存放位置（自動產生，不上傳）
@@ -119,6 +134,7 @@ photo-picker/
 
 | 版本 | 內容 |
 |---|---|
+| v2.1.0 | Windows 補齊功能與加速、更簡單的啟動、自動測試 |
 | v2.0.0 | 淺色介面、自訂標籤、三種模式、垃圾桶、硬體調校 |
 | v1.1.0 | 支援 macOS |
 | v1.0.0 | 最初的 Windows 版 |
@@ -193,3 +209,9 @@ photo-picker/
 - 挑選 / 列印 / Vlog 三種模式。
 - 可在介面中移到垃圾桶（Mac）。
 - 依實測調校：常駐縮圖程序、三段式顯示、同時拷貝 4 個檔案；支援 HEIC（Mac）。
+
+### 2026-12-24（v2.1.0）
+- Windows 補齊：選擇一段照片、移到資源回收筒、常駐縮圖程序與三段式顯示。
+- 啟動檔會檢查 Node.js、等伺服器準備好才打開瀏覽器；重複啟動會直接打開已經在執行的那一個。
+- 沒有安裝 ffmpeg 也能看縮圖。
+- 加入自動測試，在 Mac 與 Windows 上各跑一次。

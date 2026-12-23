@@ -21,14 +21,14 @@
       <div class="hint"><kbd>←</kbd> 取消標籤</div>
       <div class="hint"><kbd>空白鍵</kbd> 播放 / 放大檢查</div>
       <div class="hint"><kbd>⇧←</kbd><kbd>⇧→</kbd> 影片快轉 3 秒</div>
-      <div class="hint"><kbd>⌫</kbd> 移到垃圾桶</div>
+      <div class="hint"><kbd id="delKey">⌫</kbd> <span data-bin>移到垃圾桶</span></div>
     </div>
   </aside>
 
   <header class="toolbar">
     <button id="back" hidden>‹ 返回</button>
     <button id="pickFolder">選擇資料夾…</button>
-    <button id="pickFiles">選擇照片…</button>
+    <button id="pickFiles" title="按住 ⇧ 或 ⌘（Windows 是 Ctrl）可以選一段範圍">選擇照片…</button>
     <div class="where"><b id="srcName"></b><span id="srcInfo"></span></div>
     <button id="reload" title="重新讀取" aria-label="重新讀取">↻</button>
     <button id="bulkTrash" class="danger" hidden></button>
@@ -44,7 +44,7 @@
       <span class="fname" id="fname"></span>
       <span class="meta" id="meta"></span>
       <button id="reveal" hidden></button>
-      <button id="trash" class="danger" hidden>移到垃圾桶</button>
+      <button id="trash" class="danger" hidden data-bin>移到垃圾桶</button>
     </footer>
   </main>
 
@@ -74,7 +74,7 @@
     </form>
   </dialog>
 
-  <div class="veil" id="veil" hidden>請在 Finder 視窗中選擇…<small>如果沒看到，可能在瀏覽器後面</small></div>
+  <div class="veil" id="veil" hidden>請在系統視窗中選擇…<small>如果沒看到，可能在瀏覽器後面</small></div>
   <div class="toast" id="toast" role="status"></div>
   <script src="app.js"></script>
 </body>

@@ -1,6 +1,7 @@
 // Photo Picker — local server: browse photos/videos, tag them with keys, then move/copy each tag to its folder.
-// Zero dependencies: Node >= 18. Windows also needs ffmpeg on PATH (thumbnails, HEVC fallback);
-// macOS uses its built-in tools (sips, qlmanage, avconvert) and only prefers ffmpeg for video if present.
+// Zero dependencies: Node >= 18. ffmpeg is optional: on Windows it makes thumbnails lighter and converts
+// videos the browser can't play; macOS uses its built-in tools instead.
+// Usage: node server.js [config.json] [--open]
 'use strict';
 const http = require('http');
 const fs = require('fs');
@@ -10,9 +11,11 @@ const crypto = require('crypto');
 const os = require('os');
 const { spawn } = require('child_process');
 const IS_MAC = process.platform === 'darwin';
+const IS_WIN = process.platform === 'win32';
 
 const ROOT = __dirname;
-const CONFIG_FILE = path.resolve(process.argv[2] || path.join(ROOT, 'config.json'));
+const OPEN = process.argv.includes('--open'); // open the browser once ready
+const CONFIG_FILE = path.resolve(process.argv.slice(2).find((a) => !a.startsWith('--')) || path.join(ROOT, 'config.json'));
 const STATE_FILE = path.join(path.dirname(CONFIG_FILE), 'state.json'); // tags given to photos live next to the config
 const readJSON = (f) => { try { return JSON.parse(fs.readFileSync(f, 'utf8')); } catch { return {}; } };
 const config = readJSON(CONFIG_FILE);
@@ -25,7 +28,7 @@ for (const d of [THUMB_DIR, TRANS_DIR]) fs.mkdirSync(d, { recursive: true });
 // ---------- settings ----------
 let SRC = config.sourceDir || '';                 // folder being browsed
 let ONLY = config.sourceFiles || null;            // file names, when only some photos of SRC were picked
-config.base ||= (config.defaults && config.defaults.targetDir) || path.join(os.homedir(), 'Pictures'); // tag folders are created here
+config.base ||= (config.defaults && config.defaults.targetDir) || [path.join(os.homedir(), 'Pictures'), os.homedir()].find((p) => fs.existsSync(p)); // tag folders are created here
 // Three workflows, each with its own tags, its own answers per photo, and its own move/copy choice.
 // A tag's name is its folder name; `dir` overrides the location with an existing folder.
 const tag = (id, key, name, color) => ({ id, key, name, color, dir: '' });
@@ -101,6 +104,7 @@ async function listMedia(dir, only) {
   }));
   return files.filter(Boolean).sort((a, b) => a.time - b.time || a.name.localeCompare(b.name, 'en'));
 }
+const countHeic = async (dir) => (await fsp.readdir(dir).catch(() => [])).filter((n) => !n.startsWith('.') && isHeic(n)).length;
 const countMedia = async (dir) => (await fsp.readdir(dir).catch(() => [])).filter(kindOf).length;
 
 // A client-supplied file name must be a plain name inside `root`.
@@ -167,13 +171,20 @@ async function pickNativeMac({ title, initial, files }) {
   return out.split('\n').filter(Boolean).map((p) => path.resolve(p)).join('\n') || null; // resolve() drops the trailing slash
 }
 
+const winHelper = (mode, req) => run('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-STA', '-File',
+  path.join(ROOT, 'win-helper.ps1'), '-Mode', mode], { input: Buffer.from(JSON.stringify(req), 'utf8').toString('base64') });
+
 let pickBusy = false;
 async function pickNative({ title, ok, initial, files }) {
   if (pickBusy) throw new Error('選擇資料夾視窗已經開著了');
   pickBusy = true;
   try {
     if (IS_MAC) return await pickNativeMac({ title, initial, files });
-    if (files) throw new Error('選擇個別照片目前只支援 Mac');
+    if (files) {
+      const ext = [...IMAGE_EXT, ...VIDEO_EXT].map((e) => `*${e}`).join(';');
+      const out = (await winHelper('files', { title, initial: path.resolve(initial || os.homedir()), filter: `照片與影片|${ext}` })).trim();
+      return Buffer.from(out, 'base64').toString('utf8') || null;
+    }
     if (!picker || picker.dead) picker = startPicker();
     const p = picker;
     await p.ready;
@@ -329,7 +340,15 @@ async function apiTransfer({ mode, plan }) {
 // ---------- Trash ----------
 // Files always go to the system Trash (recoverable); this program never deletes a photo permanently.
 async function trashFiles(files) {
-  if (!IS_MAC) throw new Error('移到垃圾桶目前只支援 Mac');
+  if (IS_WIN) {
+    return winHelper('trash', { files }).catch((e) => {
+      const why = { NO_RECYCLE_BIN: '這個磁碟沒有資源回收筒，為了避免永久刪除，沒有刪除任何檔案', RECYCLE_BIN_OFF: '資源回收筒被設定為直接刪除，為了避免永久刪除，沒有刪除任何檔案',
+        TOO_LARGE_FOR_BIN: '有檔案比資源回收筒的容量還大，為了避免永久刪除，這一批沒有刪除' };
+      const k = Object.keys(why).find((x) => e.message.includes(x));
+      throw k ? new Error(why[k]) : e;
+    });
+  }
+  if (!IS_MAC) throw new Error('移到垃圾桶只支援 Mac 與 Windows');
   if (fs.existsSync('/usr/bin/trash')) return run('/usr/bin/trash', files);
   return run('/usr/bin/osascript', ['-e', `on run argv
     set fs to {}
@@ -366,11 +385,12 @@ function revealFile(file) {
 
 // ---------- media helpers ----------
 // Resolves with stdout. `timeout` (ms) kills a stuck tool; 0 = wait forever.
-function run(cmd, args, { timeout = 0 } = {}) {
+function run(cmd, args, { timeout = 0, input } = {}) {
   return new Promise((resolve, reject) => {
     const p = spawn(cmd, args, { windowsHide: true, timeout });
     let err = '';
     const out = [];
+    if (input !== undefined) { p.stdin.on('error', () => {}); p.stdin.end(input); }
     p.stdout.on('data', (d) => out.push(d));
     p.stderr.on('data', (d) => { err += d; if (err.length > 8000) err = err.slice(-8000); });
     p.on('error', reject);
@@ -392,16 +412,17 @@ function limiter(max) {
 let ffmpegCheck = null;
 const hasFfmpeg = () => (ffmpegCheck ||= run('ffmpeg', ['-version']).then(() => true, () => false));
 
-// ---------- macOS helper pool ----------
+// ---------- preview helper pool (mac-media.js / win-media.ps1) ----------
 // Making previews is limited by decoding and by starting programs, not by the SSD. mac-media.js helpers stay
 // running, so 8 of them make ~200 thumbnails/s where one sips per photo made ~35/s (M5 Pro, 5 MB JPEGs).
 const HELPERS = config.helpers || Math.max(2, Math.min(8, Math.floor(os.cpus().length / 2)));
-const HELPER_PIXELS = 40e6; // replace a helper after this much output: it keeps ~5 bytes per pixel in memory
+const HELPER_PIXELS = IS_MAC ? 40e6 : Infinity; // macOS only: replace a helper after this much output: it keeps ~5 bytes per pixel in memory
 const mediaQueue = [];      // { job, prio, res, rej }: 0 = photo on screen soon, 1 = visible thumbnail, 2 = background
 const helpers = new Set();
 let idleTimer = 0;
 function startHelper() {
-  const proc = spawn('/usr/bin/osascript', ['-l', 'JavaScript', path.join(ROOT, 'mac-media.js')]);
+  const proc = IS_MAC ? spawn('/usr/bin/osascript', ['-l', 'JavaScript', path.join(ROOT, 'mac-media.js')])
+    : spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-STA', '-File', path.join(ROOT, 'win-media.ps1')], { windowsHide: true });
   const h = { proc, task: null, pixels: 0, timer: 0 };
   helpers.add(h);
   let buf = '';
@@ -428,8 +449,8 @@ function pumpMedia() {
     const [t] = mediaQueue.splice(best, 1);
     h.task = t;
     h.pixels += t.job.size * t.job.size * 0.7;
-    h.timer = setTimeout(() => h.proc.kill('SIGKILL'), 30000);
-    // ASCII-only JSON, as mac-media.js expects.
+    h.timer = setTimeout(() => h.proc.kill('SIGKILL'), 45000);
+    // ASCII-only JSON, as the helpers expect.
     h.proc.stdin.write(JSON.stringify(t.job).replace(/[^\x00-\x7f]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`) + '\n');
   }
   for (let n = Math.min(HELPERS - helpers.size, mediaQueue.length); n > 0; n--) startHelper(), queueMicrotask(pumpMedia);
@@ -437,7 +458,8 @@ function pumpMedia() {
   idleTimer = setTimeout(() => { for (const h of helpers) if (!h.task) { helpers.delete(h); h.proc.stdin.end(); } }, 60000);
   idleTimer.unref();
 }
-const macMedia = (job, prio) => new Promise((res, rej) => { mediaQueue.push({ job, prio, res, rej }); pumpMedia(); });
+const makeMedia = (job, prio) => new Promise((res, rej) => {
+  if (!IS_MAC && !IS_WIN) return rej(new Error('no preview helper on this system')); mediaQueue.push({ job, prio, res, rej }); pumpMedia(); });
 
 // Fast screen-size version of a photo; the browser swaps in the original when you pause on it.
 const PREVIEW_DIR = path.join(CACHE, 'previews');
@@ -448,7 +470,7 @@ async function preview(src) {
   const out = path.join(PREVIEW_DIR, `${idOf(src)}-${Math.round(st.mtimeMs)}.jpg`);
   if (fs.existsSync(out)) return out;
   if (!previewJobs.has(out)) {
-    previewJobs.set(out, macMedia({ src, out: out + '.tmp.jpg', size: 2560, quality: 0.85 }, 0)
+    previewJobs.set(out, makeMedia({ src, out: out + '.tmp.jpg', size: 2560, quality: 0.85 }, 0)
       .then(() => fsp.rename(out + '.tmp.jpg', out)).then(() => out).finally(() => previewJobs.delete(out)));
   }
   return previewJobs.get(out);
@@ -463,7 +485,7 @@ async function preview(src) {
 let warmed = '';
 function warmThumbs(files) {
   const key = `${SRC}|${files.length}`;
-  if (!IS_MAC || key === warmed) return;
+  if (key === warmed) return;
   warmed = key;
   for (let i = mediaQueue.length - 1; i >= 0; i--) if (mediaQueue[i].prio === 2) mediaQueue.splice(i, 1)[0].rej(new Error('cancelled'));
   const dir = SRC;
@@ -526,10 +548,10 @@ async function thumbnail(src, prio = 1) {
     '-frames:v', '1', '-vf', 'scale=360:360:force_original_aspect_ratio=decrease', '-q:v', '5',
     '-y', tmp,
   ]);
-  const viaMac = () => macMedia({ src, out: tmp, size: 360, video: isVideo }, prio)
-    .catch((e) => { if (e.message === 'cancelled') throw e; return thumbLimit(() => macThumb(src, tmp, isVideo)); })
-    .catch(async (e) => { if (isVideo && e.message !== 'cancelled' && await hasFfmpeg()) return viaFfmpeg(); throw e; });
-  const make = IS_MAC ? viaMac : () => thumbLimit(viaFfmpeg);
+  // Fast helper → macOS command-line tools → ffmpeg if installed. If all fail, the browser draws the file itself.
+  const make = () => makeMedia({ src, out: tmp, size: 360, video: isVideo }, prio)
+    .catch((e) => { if (e.message === 'cancelled' || !IS_MAC) throw e; return thumbLimit(() => macThumb(src, tmp, isVideo)); })
+    .catch(async (e) => { if (e.message !== 'cancelled' && await hasFfmpeg()) return thumbLimit(viaFfmpeg); throw e; });
   const job = Promise.resolve(make().then(() => fsp.rename(out + '.tmp.jpg', out)).then(() => out))
     .finally(() => thumbJobs.delete(out));
   thumbJobs.set(out, job);
@@ -731,7 +753,7 @@ async function apiState() {
     const p = tagDir(t);
     return { ...t, path: p, exists: await isDir(p), count: await countMedia(p) };
   }));
-  const base = { mac: IS_MAC, base: config.base, baseOk: await isDir(config.base), mode: set.mode, tags,
+  const base = { mac: IS_MAC, win: IS_WIN, base: config.base, baseOk: await isDir(config.base), mode: set.mode, tags,
     set: set.id, kind: set.kind, sets: config.sets.map(({ id, name }) => ({ id, name })), advance: config.advance !== false,
     recent: state.recent, readAhead: READ_AHEAD, source: SRC };
   if (!SRC || !(await isDir(SRC))) return { ...base, missing: true, files: [], assigned: {} };
@@ -742,7 +764,7 @@ async function apiState() {
   const ids = new Set(set.tags.map((t) => t.id));
   const assigned = {};
   for (const f of files) if (ids.has(mine[f.name])) assigned[f.name] = mine[f.name];
-  return { ...base, srcId: idOf(SRC), partial: !!ONLY, files, assigned, last: folder().last };
+  return { ...base, srcId: idOf(SRC), partial: !!ONLY, hidden: IS_MAC ? 0 : await countHeic(SRC), files, assigned, last: folder().last };
 }
 
 const POST = {
@@ -809,8 +831,11 @@ const server = http.createServer(async (req, res) => {
       if (url.searchParams.get('d') !== idOf(SRC)) { res.writeHead(410); return res.end(); }
       if (p === '/transcoded') return sendFile(req, res, transcodedPath(file));
       try {
-        if (p === '/thumb') return sendFile(req, res, await thumbnail(file), 'no-cache');
-        if (p === '/preview' && IS_MAC && kindOf(name) === 'image') {
+        if (p === '/thumb') {
+          const small = await thumbnail(file).catch((e) => { if (kindOf(name) === 'image' && !isHeic(name)) return file; throw e; });
+          return sendFile(req, res, small, 'no-cache');
+        }
+        if (p === '/preview' && kindOf(name) === 'image') {
           const small = await preview(file).catch(() => null); // unreadable by ImageIO: send the original instead
           if (small) return sendFile(req, res, small, 'no-cache');
         }
@@ -828,12 +853,21 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
+function openBrowser() {
+  if (!OPEN) return;
+  const url = `http://localhost:${PORT}`;
+  const [cmd, args] = IS_MAC ? ['/usr/bin/open', [url]] : IS_WIN ? ['cmd.exe', ['/c', 'start', '', url]] : ['xdg-open', [url]];
+  spawn(cmd, args, { stdio: 'ignore', windowsHide: true }).on('error', () => console.log(`請在瀏覽器開啟 ${url}`));
+}
 server.on('error', (e) => {
+  if (e.code === 'EADDRINUSE') openBrowser(); // started twice: show the one that is already running
+  process.exitCode = 1;
   console.error(e.code === 'EADDRINUSE' ? `Photo Picker 已經開著了：http://localhost:${PORT}` : e.message);
-  process.exit(1);
+  setTimeout(() => process.exit(1), 500);
 });
 server.listen(PORT, '127.0.0.1', () => {
   console.log(`Photo Picker running at http://localhost:${PORT}`);
   console.log(`  photos : ${SRC || '(choose in the browser)'}`);
   console.log(`  folders: ${config.base}`);
+  openBrowser();
 });

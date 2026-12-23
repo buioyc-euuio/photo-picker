@@ -3,7 +3,7 @@
 'use strict';
 const fs = require('fs'), os = require('os'), path = require('path'), { spawn, execFileSync } = require('child_process');
 const T = fs.realpathSync.native(fs.mkdtempSync(path.join(os.homedir(), '.photo-picker-test-')));
-const SRC = path.join(T, '旅行 照片'), PORT = 8790, B = `http://localhost:${PORT}`;
+const SRC = path.join(T, '旅行 照片'), PORT = 8790, B = `http://127.0.0.1:${PORT}`;
 const WIN = process.platform === 'win32', MAC = process.platform === 'darwin';
 let failed = 0;
 const ok = (name, cond, info) => { if (!cond) failed++; console.log(cond ? 'PASS' : 'FAIL', name, cond ? '' : JSON.stringify(info)); };

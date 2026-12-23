@@ -252,8 +252,29 @@ async function openSources(list) {
   state.recent = [...dirs, ...state.recent.filter((p) => !dirs.includes(p))].slice(0, 8);
   await Promise.all([saveConfig(), saveState()]);
 }
-// Whole folders plus single photos, wherever they are.
-const openPaths = (dirs, files) => {
+// A chosen folder brings its subfolders along: every one that holds photos becomes a source of its own.
+// Tag folders inside it are left out (already sorted), and so are hidden folders and macOS packages.
+const MAX_FOLDERS = 300;
+const PACKAGE = /\.(app|photoslibrary|photolibrary|aplibrary|lrdata|bundle|fcpbundle|imovielibrary)$/i;
+async function withSubfolders(root) {
+  const tagDirs = new Set(config.sets.flatMap((s) => s.tags.map((t) => path.resolve(tagDir(t)).toLowerCase())));
+  const found = [];
+  const visit = async (dir) => {
+    const list = await fsp.readdir(dir, { withFileTypes: true }).catch(() => []); // no permission: skip it
+    if (list.some((e) => !e.isDirectory() && !e.name.startsWith('.') && (kindOf(e.name) || isHeic(e.name)))) found.push(dir);
+    if (found.length > MAX_FOLDERS) throw new Error(`「${path.basename(root) || root}」裡有超過 ${MAX_FOLDERS} 個照片資料夾，請選小一點的範圍`);
+    const subs = list.filter((e) => e.isDirectory() && !PACKAGE.test(e.name) && !/^([.$]|System Volume Information$)/.test(e.name))
+      .map((e) => path.join(dir, e.name)).filter((p) => !tagDirs.has(p.toLowerCase()))
+      .sort((a, b) => a.localeCompare(b, 'zh-Hant', { numeric: true }));
+    for (const sub of subs) await visit(sub);
+  };
+  await visit(path.resolve(root));
+  return found.length ? found : [root];
+}
+// Whole folders (with their subfolders) plus single photos, wherever they are.
+const openPaths = async (roots, files) => {
+  const dirs = [];
+  for (const r of roots) dirs.push(...await withSubfolders(r));
   const by = new Map();
   for (const f of files) by.set(path.dirname(f), [...(by.get(path.dirname(f)) || []), path.basename(f)]);
   return openSources([...dirs.map((dir) => ({ dir })), ...[...by].map(([dir, only]) => ({ dir, only }))]);

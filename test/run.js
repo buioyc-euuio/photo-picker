@@ -121,6 +121,17 @@ const has = (...p) => fs.existsSync(path.join(T, ...p));
     drag(D1, path.join(D2, 'd3.jpg'));
     r = await api('/api/drop', { folders: [{ name: '拖曳 一', sample: ['d1.jpg'] }], files: [{ name: 'd3.jpg', size: 5 }] });
     ok('dropping a folder and one photo', (await names()) === 'd1.jpg,d3.jpg', r);
+    // A big folder with folders inside; its tag folder and hidden folders must stay out.
+    const big = path.join(T, '大資料夾');
+    for (const p of ['top.jpg', 'day 2/a.jpg', 'day 10/a.jpg', 'day 10/深/b.jpg', '空的/說明.txt', '.hidden/x.jpg', 'keep/sorted.jpg']) { fs.mkdirSync(path.dirname(path.join(big, p)), { recursive: true }); fs.writeFileSync(path.join(big, p), p); }
+    await api('/api/settings', { base: big, tags: [tag('k', 'k', 'keep')] });
+    drag(big);
+    r = await api('/api/drop', { folders: [{ name: '大資料夾', sample: ['top.jpg'] }] });
+    s = await api('/api/state');
+    ok('a big folder opens with its subfolders', s.sources.map((x) => x.name).join() === '大資料夾,day 2,day 10,深' && s.files.length === 4, s.sources);
+    await api('/api/settings', { base: T, tags: [tag('k', 'k', 'keep'), tag('n', 'n', '新資料夾')] });
+    drag(D1, path.join(D2, 'd3.jpg'));
+    await api('/api/drop', { folders: [{ name: '拖曳 一', sample: ['d1.jpg'] }], files: [{ name: 'd3.jpg', size: 5 }] });
     r = await api('/api/drop', { folders: [{ name: '沒有這個資料夾', sample: [] }] });
     ok('an unknown folder is refused and nothing changes', r.http === 400 && (await names()) === 'd1.jpg,d3.jpg', r);
     if (WIN) {

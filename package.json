@@ -1,6 +1,6 @@
 {
   "name": "photo-picker",
-  "version": "2.2.0",
+  "version": "2.3.0",
   "private": true,
   "description": "Browse trip photos and videos, tag them with keys, then move or copy each tag to its folder",
   "scripts": { "start": "node server.js --open", "test": "node test/run.js" },

@@ -2,6 +2,11 @@
 // Folder picker dialog: choose the input (browse) and output (save-to) folders.
 // Browsers never reveal real paths from their own folder picker, so the server lists the folders.
 
+// The server only listens on this computer, so the browser's platform is the server's platform.
+const IS_MAC = /Mac/.test(navigator.platform);
+const SEP = IS_MAC ? '/' : '\\';
+const FILE_MANAGER = IS_MAC ? ' Finder ' : '檔案總管';
+
 const FolderDialog = (() => {
   const $ = (id) => document.getElementById(id);
   const dlg = $('folderDlg');
@@ -35,10 +40,11 @@ const FolderDialog = (() => {
     };
     add('本機', '');
     if (!p) return;
-    const parts = p.split('\\').filter(Boolean);
+    const parts = p.split(SEP).filter(Boolean);
     let acc = '';
     parts.forEach((part, i) => {
-      acc = i === 0 ? `${part}\\` : `${acc}${i > 1 ? '\\' : ''}${part}`;
+      if (IS_MAC) acc += `/${part}`;
+      else acc = i === 0 ? `${part}\\` : `${acc}${i > 1 ? '\\' : ''}${part}`;
       box.appendChild(Object.assign(document.createElement('span'), { textContent: '›' }));
       add(part, acc);
     });
@@ -67,7 +73,7 @@ const FolderDialog = (() => {
       return row;
     }));
     if (!data.dirs.length) list.innerHTML = '<div class="fd-empty">（沒有子資料夾）</div>';
-    $('fdCount').textContent = here ? `此資料夾有 ${data.media} 個照片 / 影片` : '請選擇磁碟';
+    $('fdCount').textContent = here ? `此資料夾有 ${data.media} 個照片 / 影片` : IS_MAC ? '請選擇位置或磁碟' : '請選擇磁碟';
     $('fdPick').disabled = !here;
   }
 
@@ -88,13 +94,13 @@ const FolderDialog = (() => {
     } catch (e) { setError(e.message); }
   }
 
-  // Native Windows "Select folder" dialog, opened by the server (the browser can't reveal real paths).
+  // Native "Select folder" dialog (Windows or macOS), opened by the server (the browser can't reveal real paths).
   async function nativePick(which) {
     setActive(which);
     const box = dlg.querySelector('.fd');
     const note = $('fdNote');
     const prevNote = note.textContent;
-    note.textContent = '請在跳出的 Windows 視窗中選擇資料夾…（如果沒看到，可能在瀏覽器後面）';
+    note.textContent = '請在跳出的系統視窗中選擇資料夾…（如果沒看到，可能在瀏覽器後面）';
     box.classList.add('busy');
     try {
       const r = await api('/api/pick-native', { which, initial: fields[which].value.trim() });
@@ -159,6 +165,15 @@ const FolderDialog = (() => {
     dlg.classList.remove('open');
     if (resolveOpen) resolveOpen(applied);
     resolveOpen = null;
+  }
+
+  if (IS_MAC) { // the markup carries the Windows wording
+    fields.source.placeholder = '例如 /Volumes/我的硬碟/旅行照片（可直接貼上路徑）';
+    fields.target.placeholder = '例如 /Users/你的名字/Pictures/精選';
+    for (const b of dlg.querySelectorAll('.fd-native')) {
+      b.textContent = '📂 用 Finder 選擇…';
+      b.title = '用 macOS 內建的選擇資料夾視窗';
+    }
   }
 
   // Wire up

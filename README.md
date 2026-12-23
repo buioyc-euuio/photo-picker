@@ -8,9 +8,16 @@
 ## 一、使用指引
 
 ### 1. 啟動
-- 雙擊 `start.bat`，會自動開啟 http://localhost:8765
-  （或在此資料夾執行 `node server.js`，再用 Chrome / Edge 開啟網址）
-- 黑色視窗（伺服器）要保持開著；關掉視窗就結束程式。
+兩個系統都要先安裝 [Node.js](https://nodejs.org)（18 以上）。
+- **Windows**：雙擊 `start.bat`，會自動開啟 http://localhost:8765
+  （或在此資料夾執行 `node server.js`，再用 Chrome / Edge 開啟網址）。另外需要 ffmpeg。
+- **Mac**：雙擊 `start.command`，會自動開啟瀏覽器。不需要另外安裝 ffmpeg。
+  - 如果 macOS 說無法打開或沒有權限，在「終端機」進入此資料夾後執行 `bash start.command`。
+  - 第一次讀取桌面、下載項目或外接硬碟時，macOS 會詢問是否允許「終端機」取用，請按「允許」。
+- 黑色視窗 / 終端機視窗（伺服器）要保持開著；關掉視窗就結束程式。
+
+> 以下說明以 Windows 為例。在 Mac 上，「檔案總管」就是 Finder，「📂 Windows 選擇…」會顯示為「📂 用 Finder 選擇…」，
+> 路徑寫法是 `/Volumes/硬碟名稱/資料夾`；沒有 Home / End / PageUp / PageDown 鍵的鍵盤，用 fn + 方向鍵。
 
 ### 2. 選擇資料夾
 - **預設資料夾**：每次啟動會自動開啟預設的輸入 / 輸出資料夾（目前是 `D:\美國第四周0714-0720` → `E:\美國之旅照片萃取-影印、素材挑選\美國第四周0714-0720\0714oceanside`）。
@@ -69,7 +76,8 @@
   讓卡住的時間被「已經複製好的檔案」吸收。看到綠色圖示就代表已經在快取裡。剛跳到很遠的位置時，需要幾秒讓快取追上。
 - **影片出現「正在轉檔」**：iPhone 影片多為 HEVC 格式，若瀏覽器無法播放，程式會自動用 ffmpeg 轉成 H.264（第一次約 10–20 秒，之後有快取）。
 - **跳出「資料夾找不到」**：通常是外接硬碟沒接上，接上後重新選擇即可。
-- **更新程式後畫面沒變**：在瀏覽器按 F5 重新整理；若改到伺服器，需關掉黑色視窗再重新執行 `start.bat`。
+- **更新程式後畫面沒變**：在瀏覽器按 F5 重新整理；若改到伺服器，需關掉黑色視窗再重新執行 `start.bat`（Mac 是 `start.command`）。
+- **Mac 上 `.webm` 影片沒有縮圖或無法轉檔**：macOS 內建工具不支援 webm，安裝 ffmpeg 後程式會自動改用它處理影片。
 
 ---
 
@@ -79,12 +87,13 @@
 |---|---|---|
 | 伺服器 | Node.js（≥18）內建 `http` 模組 | **零套件**，不需要 `npm install` |
 | 前端 | 原生 HTML / CSS / JavaScript | 沒有框架、沒有建置步驟 |
-| 縮圖 | ffmpeg | 右側縮圖，會依 EXIF 自動轉正，快取在 `.cache/thumbs` |
-| 影片備援 | ffmpeg（NVENC / QSV / AMF 硬體編碼，沒有則用 libx264） | 瀏覽器不能播 HEVC 時才轉 H.264，快取在 `.cache/transcoded` |
+| 縮圖 | Windows：ffmpeg；Mac：內建 `sips`（照片）、`qlmanage`（影片，有 ffmpeg 則優先用） | 右側縮圖，會依 EXIF 自動轉正，快取在 `.cache/thumbs` |
+| 影片備援 | Windows：ffmpeg（NVENC / QSV / AMF 硬體編碼，沒有則用 libx264）；Mac：ffmpeg（VideoToolbox），沒有則用內建 `avconvert` | 瀏覽器不能播 HEVC 時才轉 H.264，快取在 `.cache/transcoded` |
 | SSD 預讀快取 | Node 串流複製 | 把接下來的照片 / 影片從慢速輸入硬碟複製到本機 SSD，快取在 `.cache/videos`（預設上限 8 GB） |
 | Windows 原生選資料夾 | PowerShell + C#（IFileOpenDialog COM） | `pick-folder.ps1`；伺服器保持一個常駐程序，因為 PowerShell 啟動要 3–4 秒 |
+| Mac 原生選資料夾 | `osascript`（AppleScript `choose folder`） | 每次開啟時執行，不需要常駐程序；路徑以參數傳入，不拼進指令碼 |
 
-> 本機的 Python 安裝已損壞，所以選擇 Node.js；Node 22 與 ffmpeg 8 已安裝在這台電腦。
+> Windows 電腦的 Python 安裝已損壞，所以選擇 Node.js；Node 22 與 ffmpeg 8 已安裝在那台電腦。
 
 ### 檔案結構
 ```
@@ -92,13 +101,15 @@ photo-picker/
 ├─ server.js          伺服器：列檔、串流（支援 Range 以便影片拖曳）、縮圖、轉檔、複製、選資料夾
 ├─ config.json        目前的輸入 / 輸出資料夾與 port（由介面自動寫入）
 ├─ state.json         每個輸入資料夾的標記清單與最後瀏覽位置、最近使用的資料夾
-├─ start.bat          一鍵啟動
+├─ start.bat          一鍵啟動（Windows）
+├─ start.command      一鍵啟動（Mac）
 ├─ pick-folder.ps1    Windows 原生「選擇資料夾」視窗（伺服器以常駐模式 -Serve 執行）
 ├─ public/
 │  ├─ index.html      版面
 │  ├─ style.css       樣式（深色主題）
 │  ├─ app.js          瀏覽、預載、鍵盤、標記、儲存、右鍵選單、重新讀取
 │  └─ folders.js      選擇資料夾視窗
+├─ .gitattributes     固定 start.command 的換行格式，避免在 Windows 上存檔後 Mac 無法執行
 ├─ .gitignore         不上傳 .cache/、config.json、state.json（含個人資料夾路徑）
 └─ .cache/            縮圖與轉檔快取（可隨時刪除）
 ```
@@ -124,24 +135,25 @@ photo-picker/
 - **列出資料夾失敗時自動重試一次**（USB 裝置偶爾會回傳「未知錯誤」）。
 - **已儲存判斷**：以檔名前段 `YYYYMMDD_HHMMSS-編號` 比對，所以輸出資料夾裡改過名字的檔案（例如 `…走樓梯.mov`）也認得。
 - **安全**：只監聽 127.0.0.1（外部連不到）；檔名檢查防止路徑穿越；複製使用「不覆蓋」模式並保留原始修改時間。
+- **略過 `._` 開頭的檔案**：Mac 在 exFAT / FAT 硬碟上會產生 `._檔名.jpg` 附屬檔，它們不是真的照片。
 - **容錯**：輸入資料夾中正在被其他程式搬移 / 鎖住的檔案會被略過，不會讓整個清單失敗。
 
 ### API（給開發者）
 | 方法 | 路徑 | 用途 |
 |---|---|---|
 | GET | `/api/state` | 兩個資料夾的檔案清單、標記、最後位置 |
-| GET | `/api/dirs?path=` | 資料夾選擇器：列出磁碟 / 子資料夾 |
+| GET | `/api/dirs?path=` | 資料夾選擇器：列出磁碟（Mac 為常用資料夾與 `/Volumes`）/ 子資料夾 |
 | POST | `/api/config` | 設定輸入 / 輸出資料夾 |
 | POST | `/api/mkdir` | 建立新資料夾 |
 | POST | `/api/stash` · `/api/position` | 標記 / 記錄位置 |
 | POST | `/api/commit` | 複製標記的檔案並驗證 |
 | GET | `/api/fileinfo?which=src\|dst&name=` | 檢查檔案是否存在；並找出另一邊對應的檔案（同時間戳），比對大小 |
-| POST | `/api/reveal` | 在檔案總管中選取該檔案 |
+| POST | `/api/reveal` | 在檔案總管 / Finder 中選取該檔案 |
 | POST | `/api/transcode` | HEVC → H.264 備援轉檔 |
 | POST | `/api/prefetch` | 設定要放進 SSD 快取的影片（依優先順序），回傳快取狀態 |
 | GET | `/api/vcache` | SSD 快取狀態（已快取、正在複製與進度） |
 | POST | `/api/defaults` | 設定預設的輸入 / 輸出資料夾 |
-| POST | `/api/pick-native` | 開啟 Windows 原生選擇資料夾視窗，回傳選到的路徑 |
+| POST | `/api/pick-native` | 開啟系統原生選擇資料夾視窗（Windows / Mac），回傳選到的路徑 |
 | GET | `/media/src` · `/media/dst` · `/thumb/*` · `/transcoded` | 原檔串流、縮圖、轉檔結果 |
 
 用另一份設定測試（不會動到正式資料夾）：`node server.js 其他路徑\config.json`，
@@ -175,6 +187,9 @@ photo-picker/
 6. **不綁死路徑**：輸入 / 輸出資料夾可以隨時在介面中切換，不用改程式碼。
 7. **零安裝、純本機**：不需要安裝套件，照片不會上傳到任何地方。
 
+8. **Windows 和 Mac 共用一份程式**：使用者也想在 Mac 上使用。不另外複製一份 Mac 版，而是在同一份程式裡依系統切換，
+   以後新功能只要改一次。Mac 盡量用系統內建工具，只需要安裝 Node.js。
+
 ### 討論過、尚未實作的點子
 - 多個輸出資料夾對應不同按鍵（例如 → 存到 Oceanside、D 存到迪士尼），或依日期自動分配。
 - 按 → 標記後自動跳到下一張（少按一次鍵）。
@@ -202,3 +217,8 @@ photo-picker/
 
 ### 2026-09-29
 - 建立 Git 版本庫並上傳到 GitHub；新增 `.gitignore`，快取（約 7.6 GB）與含個人路徑的 `config.json`、`state.json` 不會上傳。
+
+### 2026-12-23
+- 支援 macOS：新增 `start.command`；Finder 選擇資料夾、在 Finder 中顯示檔案；資料夾清單列出常用位置與外接硬碟；介面路徑與用詞依系統切換。
+- Mac 的縮圖與 HEVC 轉檔改用內建的 `sips`、`qlmanage`、`avconvert`，不必安裝 ffmpeg。
+- 忽略 `._` 開頭的 macOS 附屬檔。

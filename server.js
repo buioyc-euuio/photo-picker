@@ -1,12 +1,15 @@
 // Photo Picker — local server for browsing trip photos/videos and copying picks.
-// Zero dependencies: Node >= 18 + ffmpeg/ffprobe on PATH (for thumbnails and HEVC fallback).
+// Zero dependencies: Node >= 18. Windows also needs ffmpeg on PATH (thumbnails, HEVC fallback);
+// macOS uses its built-in tools (sips, qlmanage, avconvert) and only prefers ffmpeg for video if present.
 'use strict';
 const http = require('http');
 const fs = require('fs');
 const fsp = fs.promises;
 const path = require('path');
 const crypto = require('crypto');
+const os = require('os');
 const { spawn } = require('child_process');
+const IS_MAC = process.platform === 'darwin';
 
 const ROOT = __dirname;
 const CONFIG_FILE = path.resolve(process.argv[2] || path.join(ROOT, 'config.json'));
@@ -37,6 +40,7 @@ const MIME = {
 };
 
 const kindOf = (name) => {
+  if (name.startsWith('._')) return null; // macOS metadata companions on exFAT/FAT drives, not real photos
   const ext = path.extname(name).toLowerCase();
   return IMAGE_EXT.has(ext) ? 'image' : VIDEO_EXT.has(ext) ? 'video' : null;
 };
@@ -86,9 +90,25 @@ function safeJoin(root, name) {
 
 // ---------- folder picker ----------
 async function listDrives() {
+  if (IS_MAC) return listMacPlaces();
   const letters = 'CDEFGHIJKLMNOPQRSTUVWXYZAB'.split('');
   const found = await Promise.all(letters.map(async (l) => ((await isDir(`${l}:\\`)) ? `${l}:\\` : null)));
   return found.filter(Boolean).map((p) => ({ name: p, path: p }));
+}
+
+// macOS has no drive letters: offer the usual home folders plus every mounted volume.
+async function listMacPlaces() {
+  const home = os.homedir();
+  const places = [
+    ['個人專屬', home], ['桌面', path.join(home, 'Desktop')], ['圖片', path.join(home, 'Pictures')],
+    ['下載項目', path.join(home, 'Downloads')], ['文件', path.join(home, 'Documents')],
+  ].map(([name, p]) => ({ name, path: p }));
+  const volumes = (await fsp.readdir('/Volumes').catch(() => []))
+    .filter((n) => !n.startsWith('.'))
+    .map((n) => ({ name: n, path: path.join('/Volumes', n) }));
+  const all = [...places, ...volumes];
+  const ok = await Promise.all(all.map((d) => isDir(d.path)));
+  return all.filter((_, i) => ok[i]);
 }
 
 async function apiDirs(dir) {
@@ -157,11 +177,32 @@ function startPicker() {
   return p;
 }
 
+// macOS: the standard "choose folder" panel through osascript. Values go in as argv, never as script text.
+const MAC_PICK = `on run argv
+  activate
+  try
+    if (item 2 of argv) is "" then
+      set f to choose folder with prompt (item 1 of argv)
+    else
+      set f to choose folder with prompt (item 1 of argv) default location (POSIX file (item 2 of argv))
+    end if
+  on error number -128
+    return ""
+  end try
+  return POSIX path of f
+end run`;
+async function pickNativeMac({ title, initial }) {
+  const start = initial && (await isDir(initial)) ? path.resolve(initial) : '';
+  const out = (await run('/usr/bin/osascript', ['-e', MAC_PICK, title, start])).replace(/\n$/, '');
+  return out ? path.resolve(out) : null; // resolve() drops the trailing slash
+}
+
 let pickBusy = false;
 async function pickNative({ title, ok, initial }) {
-  if (pickBusy) throw new Error('Windows 選擇資料夾視窗已經開著了');
+  if (pickBusy) throw new Error('選擇資料夾視窗已經開著了');
   pickBusy = true;
   try {
+    if (IS_MAC) return await pickNativeMac({ title, initial });
     if (!picker || picker.dead) picker = startPicker();
     const p = picker;
     await p.ready;
@@ -184,7 +225,7 @@ async function apiMkdir({ parent, name }) {
   return target;
 }
 
-// ---------- "show in Explorer" + verification ----------
+// ---------- "show in Explorer / Finder" + verification ----------
 // Checks a file on disk; for an output file also compares it with its source (matched by timestamp key).
 async function apiFileInfo(which, name) {
   const file = safeJoin(which === 'src' ? SRC : DST, name);
@@ -207,19 +248,23 @@ async function apiFileInfo(which, name) {
   return info;
 }
 
-function revealInExplorer(file) {
+function revealFile(file) {
+  if (IS_MAC) return run('/usr/bin/open', ['-R', file]);
   // explorer.exe needs the exact form /select,"C:\path" — so bypass Node's argument quoting.
   spawn('explorer.exe', [`/select,"${file}"`], { windowsVerbatimArguments: true, detached: true, stdio: 'ignore' }).unref();
 }
 
-// ---------- ffmpeg helpers ----------
-function run(cmd, args) {
+// ---------- media helpers ----------
+// Resolves with stdout. `timeout` (ms) kills a stuck tool; 0 = wait forever.
+function run(cmd, args, { timeout = 0 } = {}) {
   return new Promise((resolve, reject) => {
-    const p = spawn(cmd, args, { windowsHide: true });
+    const p = spawn(cmd, args, { windowsHide: true, timeout });
     let err = '';
+    const out = [];
+    p.stdout.on('data', (d) => out.push(d));
     p.stderr.on('data', (d) => { err += d; if (err.length > 8000) err = err.slice(-8000); });
     p.on('error', reject);
-    p.on('close', (code) => (code === 0 ? resolve() : reject(new Error(`${cmd} exited ${code}: ${err.slice(-600)}`))));
+    p.on('close', (code) => (code === 0 ? resolve(Buffer.concat(out).toString('utf8')) : reject(new Error(`${cmd} exited ${code}: ${err.slice(-600)}`))));
   });
 }
 
@@ -234,6 +279,24 @@ function limiter(max) {
   };
   return (fn) => new Promise((res, rej) => { q.push({ fn, res, rej }); next(); });
 }
+let ffmpegCheck = null;
+const hasFfmpeg = () => (ffmpegCheck ||= run('ffmpeg', ['-version']).then(() => true, () => false));
+
+// macOS thumbnails without ffmpeg: sips for photos, Quick Look for videos.
+async function macThumb(src, out, isVideo) {
+  const toJpeg = (from) => run('/usr/bin/sips', ['-Z', '360', '-s', 'format', 'jpeg', '-s', 'formatOptions', '70', from, '--out', out], { timeout: 60000 });
+  if (!isVideo) return toJpeg(src);
+  const tmp = await fsp.mkdtemp(path.join(CACHE, 'ql-'));
+  try {
+    await run('/usr/bin/qlmanage', ['-t', '-s', '360', '-o', tmp, src], { timeout: 60000 });
+    const png = (await fsp.readdir(tmp)).find((n) => n.endsWith('.png')); // qlmanage exits 0 even when it made nothing
+    if (!png) throw new Error(`Quick Look could not read ${path.basename(src)}`);
+    await toJpeg(path.join(tmp, png));
+  } finally {
+    await fsp.rm(tmp, { recursive: true, force: true });
+  }
+}
+
 const thumbLimit = limiter(3);
 const thumbJobs = new Map();
 
@@ -242,11 +305,14 @@ function thumbnail(src) {
   if (fs.existsSync(out)) return Promise.resolve(out);
   if (thumbJobs.has(out)) return thumbJobs.get(out);
   const isVideo = kindOf(src) === 'video';
-  const job = thumbLimit(() => run('ffmpeg', [
+  const tmp = out + '.tmp.jpg';
+  const viaFfmpeg = () => run('ffmpeg', [
     '-v', 'error', ...(isVideo ? ['-ss', '0.5'] : []), '-i', src,
     '-frames:v', '1', '-vf', 'scale=360:360:force_original_aspect_ratio=decrease', '-q:v', '5',
-    '-y', out + '.tmp.jpg',
-  ]).then(() => fsp.rename(out + '.tmp.jpg', out)).then(() => out))
+    '-y', tmp,
+  ]);
+  const make = async () => (IS_MAC && !(isVideo && await hasFfmpeg()) ? macThumb(src, tmp, isVideo) : viaFfmpeg());
+  const job = thumbLimit(() => make().then(() => fsp.rename(out + '.tmp.jpg', out)).then(() => out))
     .finally(() => thumbJobs.delete(out));
   thumbJobs.set(out, job);
   return job;
@@ -256,7 +322,7 @@ function thumbnail(src) {
 let encoderArgs = null;
 async function pickEncoder() {
   if (encoderArgs) return encoderArgs;
-  const candidates = [
+  const candidates = IS_MAC ? [['h264_videotoolbox', '-q:v', '60']] : [
     ['h264_nvenc', '-preset', 'p4', '-cq', '23'],
     ['h264_qsv', '-global_quality', '23'],
     ['h264_amf', '-quality', 'balanced'],
@@ -279,8 +345,14 @@ function transcode(src) {
   if (fs.existsSync(out)) return Promise.resolve(out);
   if (transJobs.has(out)) return transJobs.get(out);
   const job = transLimit(async () => {
-    const enc = await pickEncoder();
     const t0 = Date.now();
+    if (IS_MAC && !(await hasFfmpeg())) {
+      await run('/usr/bin/avconvert', ['--preset', 'Preset1920x1080', '--source', src, '--output', out + '.tmp.mp4', '--replace']);
+      await fsp.rename(out + '.tmp.mp4', out);
+      console.log(`[transcode] ${path.basename(src)} done in ${((Date.now() - t0) / 1000).toFixed(1)}s (avconvert)`);
+      return out;
+    }
+    const enc = await pickEncoder();
     // No HDR tone-mapping: it made conversion ~2.5x slower, and a preview only needs to be recognisable.
     await run('ffmpeg', ['-v', 'error', '-hwaccel', 'auto', '-i', src, '-map', '0:v:0', '-map', '0:a:0?',
       '-vf', "scale='min(1920,iw)':-2,format=yuv420p", ...enc, '-c:a', 'aac', '-b:a', '160k',
@@ -532,7 +604,7 @@ const server = http.createServer(async (req, res) => {
       const { which, name: n } = await readBody(req);
       const info = await apiFileInfo(which === 'src' ? 'src' : 'dst', n);
       if (!info.exists) return sendJSON(res, 404, { ...info, error: `檔案不存在：${info.path}` });
-      revealInExplorer(info.path);
+      await revealFile(info.path);
       return sendJSON(res, 200, info);
     }
     if (p === '/api/commit' && post) return sendJSON(res, 200, { results: await apiCommit() });

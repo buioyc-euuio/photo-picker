@@ -313,7 +313,7 @@ async function commit() {
     renderStash();
     renderSaved();
     show(view[cur]);
-    toast(errors.length ? `Copied ${copied}, ${errors.length} failed: ${errors[0].error}` : `已儲存並確認 ${copied} 個檔案（右鍵縮圖可在檔案總管中查看）`, !!errors.length);
+    toast(errors.length ? `Copied ${copied}, ${errors.length} failed: ${errors[0].error}` : `已儲存並確認 ${copied} 個檔案（右鍵縮圖可在${FILE_MANAGER}中查看）`, !!errors.length);
   } catch (err) {
     toast(`Save failed: ${err.message}`, true);
   }
@@ -386,7 +386,7 @@ async function reveal(which, name) {
     const r = await fetch('/api/reveal', { method: 'POST', body: JSON.stringify({ which, name }) });
     const j = await r.json();
     if (!r.ok) throw new Error(j.error);
-    toast('已在檔案總管中開啟');
+    toast(`已在${FILE_MANAGER}中開啟`);
   } catch (e) { toast(e.message, true); }
 }
 
@@ -399,8 +399,8 @@ async function openCtx(ev, which, name) {
   ctx.innerHTML = `
     <div class="ctx-title"></div>
     <div class="ctx-status">檢查中…</div>
-    <button data-act="reveal">📂 在檔案總管中顯示${inOutput ? '' : '（原始檔）'}</button>
-    <button data-act="revealBackup" hidden>📂 在檔案總管中顯示（備份檔）</button>
+    <button data-act="reveal">📂 在${FILE_MANAGER}中顯示${inOutput ? '' : '（原始檔）'}</button>
+    <button data-act="revealBackup" hidden>📂 在${FILE_MANAGER}中顯示（備份檔）</button>
     ${f && !f.saved ? `<button data-act="stash">${stash.has(name) ? '✕ 取消標記' : '★ 標記'}</button>` : ''}`;
   ctx.querySelector('.ctx-title').textContent = name;
   ctx.querySelector('[data-act=reveal]').onclick = () => reveal(which, name);
@@ -508,8 +508,8 @@ let lastState = null;
 function showDirs(s) {
   const short = (p) => {
     if (!p) return '（未選擇）';
-    const parts = p.split('\\').filter(Boolean);
-    return parts.length > 2 ? '…\\' + parts.slice(-2).join('\\') : p;
+    const parts = p.split(SEP).filter(Boolean);
+    return parts.length > 2 ? `…${SEP}` + parts.slice(-2).join(SEP) : p;
   };
   $('srcPath').textContent = short(s.sourceDir);
   $('dstPath').textContent = short(s.targetDir);

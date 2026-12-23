@@ -1,576 +1,472 @@
 'use strict';
-// ---------- tuning ----------
-const AHEAD = 10;           // preload this many files after the current one
-const BEHIND = 5;           // ...and this many before it
-const MAX_INFLIGHT = 4;     // parallel downloads (browser allows 6 per host; keep 2 for the current video)
-const VIDEO_BUFFER = 2;     // upcoming videos that buffer real data; the rest only fetch metadata + first frame
-const SSD_AHEAD = 40;       // next N files (photos + videos) the server copies to the local SSD (server caps it at ~1.5 GB)
-const SSD_BEHIND = 3;       // ...plus this many before the current one
-
 const $ = (id) => document.getElementById(id);
-const esc = encodeURIComponent;
-let dirs = { srcId: '', dstId: '' }; // folder ids from the server; part of every media URL so switching folders never hits a stale browser cache
-const srcUrl = (n) => `/media/src?d=${dirs.srcId}&name=${esc(n)}`;
-const thumbUrl = (which, n) => `/thumb/${which}?d=${which === 'src' ? dirs.srcId : dirs.dstId}&name=${esc(n)}`;
+const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
+const keyLabel = (k) => (k === 'ArrowRight' ? '→' : k ? k.toUpperCase() : '按鍵');
+const fmtSize = (b) => (b >= 1e9 ? `${(b / 1e9).toFixed(2)} GB` : `${(b / 1e6).toFixed(1)} MB`);
+const pad = (n) => String(n).padStart(2, '0');
+const dayOf = (t) => { const d = new Date(t); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`; };
+const timeOf = (t) => { const d = new Date(t); return `${pad(d.getHours())}:${pad(d.getMinutes())}`; };
+const baseName = (p) => (p || '').split(/[/\\]/).filter(Boolean).pop() || p;
 
-let all = [];               // every source file, time order
-let view = [];              // filtered subset being navigated
-let target = [];            // files already in the target folder
-let stash = new Set();
-let filter = 'all';
+let S = { tags: [], files: [], assigned: {} }; // last state from the server
+let view = [];        // files shown in the strip
+let cells = [];       // strip elements, parallel to `view`
 let cur = -1;
-let rows = [];              // list row elements, parallel to `view`
-let muted = false;
+let filter = 'all';   // 'all' | 'none' | tag id
+let kind = 'all';     // 'all' | 'image' | 'video'
+let back = null;      // where "返回" goes after opening a tag folder
 
-// ================= data =================
-async function fetchState() {
-  const s = await fetch('/api/state').then((r) => r.json());
-  lastState = s;
-  showDirs(s);
-  if (s.needsSetup) return s;
-  dirs = { srcId: s.srcId, dstId: s.dstId };
-  all = s.source;
-  target = s.target;
-  stash = new Set(s.stash);
-  return s;
+async function api(url, body) {
+  const r = await fetch(url, body ? { method: 'POST', body: JSON.stringify(body) } : undefined);
+  const j = await r.json();
+  if (!r.ok) throw new Error(j.error || r.statusText);
+  return j;
+}
+const fileUrl = (kind, f) => `/${kind}?d=${S.srcId}&t=${f.time}-${f.size}&name=${encodeURIComponent(f.name)}`;
+const tagById = (id) => S.tags.find((t) => t.id === id);
+const tagOf = (f) => f && tagById(S.assigned[f.name]);
+const namesOf = (id) => S.files.filter((f) => S.assigned[f.name] === id).map((f) => f.name);
+const openTag = () => S.tags.find((t) => t.path.toLowerCase() === (S.source || '').toLowerCase()); // the tag whose folder is being browsed
+
+let toastTimer = 0;
+function toast(msg, err) {
+  $('toast').textContent = msg;
+  $('toast').className = `toast show${err ? ' err' : ''}`;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => ($('toast').className = 'toast'), err ? 6000 : 2600);
+}
+const guard = (fn) => async (...a) => { try { await fn(...a); } catch (e) { toast(e.message, true); } };
+
+// ================= loading =================
+async function load() {
+  const old = view[cur];
+  const oldSrc = S.srcId, oldSet = S.set;
+  S = await api('/api/state');
+  if (oldSet !== S.set) { kind = S.kind; filter = 'all'; }
+  $('advance').checked = S.advance;
+  $('sets').replaceChildren(...S.sets.map((s) => {
+    const b = el('button', s.id === S.set ? 'on' : '', s.name);
+    b.onclick = guard(async () => { await api('/api/set', { id: s.id }); await load(); });
+    return b;
+  }));
+  if (filter !== 'all' && filter !== 'none' && !tagById(filter)) filter = 'all';
+  if (oldSrc !== S.srcId) { filter = 'all'; images.clear(); }
+  $('pickFiles').hidden = !S.mac;
+  $('reveal').textContent = S.mac ? '在 Finder 中顯示' : '在檔案總管中顯示';
+  $('srcName').textContent = S.missing ? '' : baseName(S.source);
+  $('srcName').title = S.source || '';
+  $('srcInfo').textContent = S.missing ? '' : `${S.files.length} 個項目${S.partial ? '（已選範圍）' : ''}`;
+  $('back').hidden = !(openTag() && back);
+  build(oldSrc === S.srcId && old ? old.name : S.last, old);
 }
 
-function parseTime(name) {
-  const m = name.match(/^(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})/);
-  return m ? { day: `${m[1]}-${m[2]}-${m[3]}`, time: `${m[4]}:${m[5]}:${m[6]}` } : null;
-}
-const fmtSize = (b) => (b > 1e9 ? `${(b / 1e9).toFixed(2)} GB` : `${(b / 1e6).toFixed(1)} MB`);
-
-// ================= list =================
-function applyFilter(keepName) {
-  const test = {
-    all: () => true,
-    image: (f) => f.kind === 'image',
-    video: (f) => f.kind === 'video',
-    unsaved: (f) => !f.saved,
-  }[filter];
-  view = all.filter(test);
-  renderList();
-  let i = view.findIndex((f) => f.name === keepName);
-  if (i < 0 && keepName) i = view.findIndex((f) => f.name > keepName); // nearest later file
-  cur = -1;
-  go(i < 0 ? 0 : i);
-}
-
-function renderList() {
-  const list = $('list');
+function build(keep, near) {
+  for (const b of $('kinds').children) b.classList.toggle('on', b.dataset.k === kind);
+  view = S.files.filter((f) => kind === 'all' || f.kind === kind).filter((f) => filter === 'all' || (filter === 'none' ? !S.assigned[f.name] : S.assigned[f.name] === filter));
   const frag = document.createDocumentFragment();
-  rows = [];
-  let lastDay = null;
-  view.forEach((f, i) => {
-    const t = parseTime(f.name);
-    if (t && t.day !== lastDay) {
-      lastDay = t.day;
-      const d = document.createElement('div');
-      d.className = 'day';
-      d.textContent = t.day;
-      frag.appendChild(d);
-    }
-    const r = document.createElement('div');
-    r.className = 'row';
-    r.dataset.name = f.name;
-    r.innerHTML = `<span class="ico">${f.kind === 'video' ? '▶' : '■'}</span><span class="nm"></span><span class="mk"></span>`;
-    r.querySelector('.nm').textContent = f.name;
-    r.title = f.name;
-    r.onclick = () => go(i);
-    frag.appendChild(r);
-    rows.push(r);
-    paintRow(f, r);
+  let day = '';
+  cells = view.map((f, i) => {
+    if (dayOf(f.time) !== day) frag.append(el('div', 'day', (day = dayOf(f.time))));
+    const c = el('div', 'th');
+    c.title = f.name;
+    const img = el('img');
+    img.loading = 'lazy';
+    img.alt = '';
+    img.src = fileUrl('thumb', f);
+    c.append(img);
+    if (f.kind === 'video') c.append(el('span', 'v', '▶'));
+    c.onclick = () => go(i);
+    frag.append(c);
+    paint(f, c);
+    return c;
   });
-  list.replaceChildren(frag);
+  $('strip').replaceChildren(frag);
+  let i = view.findIndex((f) => f.name === keep);
+  if (i < 0 && near) i = view.findIndex((f) => f.time >= near.time); // current photo is gone: next one in time
+  if (i < 0 && near) i = view.length - 1;
+  cur = -1;
+  renderSide();
+  if (view.length) go(Math.max(0, i)); else showEmpty();
 }
 
-function paintRow(f, r = rows[view.indexOf(f)]) {
-  if (!r) return;
-  r.classList.toggle('stashed', stash.has(f.name));
-  r.classList.toggle('saved', !!f.saved);
-  const e = cache.get(f.name);
-  r.classList.toggle('loaded', !!e && e.state === 'ready');
-  r.classList.toggle('ssd', vStat.cached.has(f.name));
-  r.classList.toggle('caching', vStat.active === f.name);
+function paint(f, c = cells[view.indexOf(f)]) {
+  if (!c) return;
+  c.querySelector('.k')?.remove();
+  const t = tagOf(f);
+  if (t) { const k = el('span', 'k', keyLabel(t.key)); k.style.background = t.color; c.append(k); }
 }
 
-function updateFoot() {
-  const ready = [...cache.values()].filter((e) => e.state === 'ready').length;
-  const v = vStat.wanted ? `  ·  SSD 快取 ${vStat.cached.size}/${vStat.wanted}${vStat.active ? `（複製中 ${vStat.pct}%）` : ''}` : '';
-  $('listFoot').textContent = `${cur + 1} / ${view.length}  ·  已預載 ${ready}${v}`;
+// ================= sidebar + toolbar =================
+function sideItem(id, name, n, tag) {
+  const d = el('div', `item${filter === id ? ' on' : ''}`);
+  if (tag) { const dot = el('span', 'dot'); dot.style.background = tag.color; d.append(dot); }
+  d.append(el('span', 'nm', name));
+  if (tag) d.append(el('kbd', '', keyLabel(tag.key)));
+  d.append(el('span', 'n', n));
+  d.onclick = () => { filter = id; build(view[cur]?.name, view[cur]); };
+  return d;
 }
-
-// ================= preloader =================
-// Window = [cur-BEHIND, cur+AHEAD]. Priority is distance, with "behind" counting double because you
-// mostly move forward: cur, +1, +2, -1, +3, +4, -2, ... The current file is always loaded first.
-const cache = new Map(); // name -> { f, el, state: loading|ready|transcoding|error, slot }
-let inflight = 0;
-let wanted = [];
-
-function schedule() {
-  const cand = [];
-  for (let d = -BEHIND; d <= AHEAD; d++) {
-    const i = cur + d;
-    if (i >= 0 && i < view.length) cand.push({ f: view[i], cost: d < 0 ? -2 * d - 0.5 : d });
-  }
-  cand.sort((a, b) => a.cost - b.cost);
-  wanted = cand.map((c) => c.f);
-
-  // Evict anything outside the window to cap memory and free connections.
-  const keep = new Set(wanted.map((f) => f.name));
-  for (const [name, e] of cache) if (!keep.has(name)) evict(e);
-
-  // Only the next few videos buffer real data.
-  const bufferSet = new Set(view.slice(cur, cur + AHEAD + 1).filter((f) => f.kind === 'video').slice(0, VIDEO_BUFFER + 1).map((f) => f.name));
-  for (const e of cache.values()) if (e.f.kind === 'video' && bufferSet.has(e.f.name)) e.el.preload = 'auto';
-  pump(bufferSet);
-  prefetchVideos();
+function renderSide() {
+  const tagged = Object.keys(S.assigned).length;
+  const shown = S.files.filter((f) => kind === 'all' || f.kind === kind);
+  $('filters').replaceChildren(sideItem('all', '全部', shown.length), sideItem('none', '未標記', shown.filter((f) => !S.assigned[f.name]).length));
+  $('tags').replaceChildren(...S.tags.flatMap((t) => {
+    const out = [sideItem(t.id, t.name, namesOf(t.id).length, t)];
+    if (t.count) {
+      const b = el('button', 'link dest', `📁 資料夾裡有 ${t.count}`);
+      b.title = `瀏覽 ${t.path}`;
+      b.onclick = guard(async () => {
+        if (!openTag() && !S.missing) back = { path: S.source, names: S.partial ? S.files.map((f) => f.name) : null };
+        await api('/api/open', { path: t.path });
+        await load();
+      });
+      out.push(b);
+    }
+    return out;
+  }));
+  $('apply').disabled = !tagged;
+  $('apply').textContent = tagged ? `開始整理 ${tagged} 張` : '開始整理';
+  const n = bulkNames().length;
+  $('bulkTrash').hidden = !n;
+  $('bulkTrash').textContent = `這 ${n} 張移到垃圾桶`;
 }
-
-// ================= video SSD cache (server side) =================
-// Tell the server which videos to copy from the (slow) input drive to the local SSD:
-// current, then the next VIDEO_CACHE_AHEAD, then the previous one. The server copies one at a time.
-let vStat = { cached: new Set(), active: null, pct: 0, wanted: 0 };
-let vSent = '';
-let vPoll = 0;
-
-function applyVStat(s) {
-  const before = [...vStat.cached].join('|') + vStat.active;
-  vStat = { cached: new Set(s.cached), active: s.active && s.active.name, pct: s.active ? s.active.pct : 0, wanted: s.wanted };
-  if ([...vStat.cached].join('|') + vStat.active !== before) view.forEach((f, i) => paintRow(f, rows[i]));
-  updateFoot();
-  clearTimeout(vPoll);
-  if (vStat.active) vPoll = setTimeout(() => fetch('/api/vcache').then((r) => r.json()).then(applyVStat).catch(() => {}), 1000);
-}
-
-function prefetchVideos() {
-  // Priority: current, then forward in viewing order, then a few behind.
-  const names = [];
-  for (let i = cur; i < view.length && i <= cur + SSD_AHEAD; i++) names.push(view[i].name);
-  for (let i = cur - 1; i >= 0 && i >= cur - SSD_BEHIND; i--) names.push(view[i].name);
-  const key = names.join('|');
-  if (key === vSent) return;
-  vSent = key;
-  fetch('/api/prefetch', { method: 'POST', body: JSON.stringify({ names }) }).then((r) => r.json()).then(applyVStat).catch(() => {});
-}
-
-function pump(bufferSet = new Set()) {
-  for (const f of wanted) {
-    if (inflight >= MAX_INFLIGHT) break;
-    if (!cache.has(f.name)) start(f, bufferSet.has(f.name));
-  }
-  updateFoot();
-}
-
-function start(f, buffer) {
-  const e = { f, el: null, state: 'loading', slot: true };
-  cache.set(f.name, e);
-  inflight++;
-  if (f.kind === 'image') {
-    const img = new Image();
-    img.decoding = 'async';
-    img.src = srcUrl(f.name);
-    e.el = img;
-    img.decode().then(() => settle(e, 'ready'), () => settle(e, 'error'));
-  } else {
-    const v = document.createElement('video');
-    v.controls = true;
-    v.playsInline = true;
-    v.loop = false;
-    v.preload = buffer ? 'auto' : 'metadata';
-    e.el = v;
-    v.addEventListener('loadedmetadata', () => {
-      // Chrome without HEVC support plays the audio track only: videoWidth stays 0.
-      if (v.videoWidth === 0) fallback(e);
-    }, { once: true });
-    v.addEventListener('loadeddata', () => { if (e.state === 'loading') settle(e, 'ready'); });
-    v.addEventListener('error', () => fallback(e), { once: true });
-    v.src = srcUrl(f.name);
-  }
-  return e;
-}
-
-function settle(e, state) {
-  if (e.dead) return;
-  e.state = state;
-  if (e.slot) { e.slot = false; inflight--; }
-  paintRow(e.f);
-  if (view[cur] === e.f && state === 'error') showMessage(`Could not load ${e.f.name}`);
-  pump();
-}
-
-async function fallback(e) {
-  if (e.dead || e.state === 'transcoding' || e.fellBack) return;
-  e.fellBack = true;
-  e.state = 'transcoding';
-  if (e.slot) { e.slot = false; inflight--; pump(); } // server does the work; free the slot
-  if (view[cur] === e.f) show(e.f);
-  try {
-    const r = await fetch(`/api/transcode?name=${esc(e.f.name)}`, { method: 'POST' }).then((r) => r.json());
-    if (e.dead) return;
-    e.state = 'loading';
-    e.el.addEventListener('error', () => settle(e, 'error'), { once: true });
-    e.el.src = r.url;
-    if (view[cur] === e.f) show(e.f);
-  } catch {
-    settle(e, 'error');
-  }
-}
-
-function evict(e) {
-  e.dead = true;
-  if (e.slot) { e.slot = false; inflight--; }
-  cache.delete(e.f.name);
-  if (e.el) {
-    if (e.f.kind === 'video') { e.el.pause(); e.el.removeAttribute('src'); e.el.load(); }
-    else e.el.removeAttribute('src'); // aborts the download (src='' would re-request the page)
-    e.el.remove();
-  }
-  paintRow(e.f);
+// Bulk trash is offered only where the set is unambiguous: one tag, or everything in a tag's folder.
+function bulkNames() {
+  if (tagById(filter)) return namesOf(filter);
+  return openTag() && filter === 'all' && kind === 'all' ? S.files.map((f) => f.name) : [];
 }
 
 // ================= viewer =================
-function showMessage(html) {
-  $('stage').innerHTML = `<div class="msg">${html}</div>`;
+const images = new Map(); // name -> preloaded <img>
+function image(f) {
+  let img = images.get(f.name);
+  if (!img) { img = new Image(); img.decoding = 'async'; img.alt = f.name; img.src = fileUrl('preview', f); images.set(f.name, img); }
+  return img;
 }
-
-function show(f) {
+function preload() {
+  const near = [0, 1, 2, 3, -1, 4, 5, 6, -2, 7, 8, 9, 10, 11, 12, -3, -4].map((d) => view[cur + d]).filter((f) => f && f.kind === 'image');
+  const keep = new Set(near.map((f) => f.name));
+  for (const [n, img] of images) if (!keep.has(n)) { img.removeAttribute('src'); images.delete(n); }
+  near.forEach(image);
+  if (S.readAhead) api('/api/prefetch', { names: view.slice(cur, cur + 40).map((f) => f.name) }).catch(() => {});
+}
+// Photos appear in three steps: thumbnail (already loaded) → 2560 px preview → original once you pause,
+// so holding ↓ stays smooth and a photo you look at is always full quality.
+let sharpen = 0;
+function showImage(f) {
   const stage = $('stage');
-  for (const v of stage.querySelectorAll('video')) v.pause();
-  let e = cache.get(f.name);
-  if (!e) e = start(f, true); // current file jumps the queue
-  if (e.state === 'transcoding') {
-    stage.replaceChildren();
-    showMessage('<div class="spinner"></div>This video is HEVC and your browser can\'t decode it.<br>Converting to H.264 (first time only)…');
-  } else if (stage.firstChild !== e.el) {
-    stage.replaceChildren(e.el);
+  const here = () => view[cur] === f;
+  const img = image(f);
+  const failed = () => { if (here()) message('無法顯示這張照片', f.name); };
+  img.onerror = failed;
+  if (img.complete && img.naturalWidth) stage.replaceChildren(img);
+  else {
+    const small = cells[cur].querySelector('img');
+    if (small.complete && small.naturalWidth) {
+      const tmp = el('img', 'soft');
+      tmp.src = small.src;
+      const box = Math.min((stage.clientWidth - 40) / small.naturalWidth, (stage.clientHeight - 40) / small.naturalHeight);
+      tmp.width = small.naturalWidth * box; // same size as the real photo, so nothing jumps
+      stage.replaceChildren(tmp);
+    } else stage.replaceChildren();
+    img.onload = () => { if (here() && !stage.querySelector('.full')) stage.replaceChildren(img); };
   }
-  if (f.kind === 'video' && e.state !== 'transcoding') {
-    e.el.preload = 'auto';
-    e.el.muted = muted;
-    e.el.play().catch(() => {});
-  }
-  const t = parseTime(f.name);
-  const badge = $('badge');
-  badge.className = 'badge';
-  badge.textContent = '';
-  if (f.saved) { badge.textContent = 'SAVED'; badge.classList.add('saved'); }
-  else if (stash.has(f.name)) { badge.textContent = 'STASHED'; badge.classList.add('stashed'); }
-  $('fname').textContent = f.name;
-  $('meta').textContent = [t && `${t.day} ${t.time}`, fmtSize(f.size), `${cur + 1} / ${view.length}`].filter(Boolean).join('  ·  ');
+  sharpen = setTimeout(async () => {
+    const full = new Image();
+    full.className = 'full';
+    full.alt = f.name;
+    full.src = fileUrl('media', f);
+    try { await full.decode(); } catch { return; } // the preview stays
+    if (!here()) return;
+    stage.replaceChildren(full);
+    const w = full.naturalWidth, h = full.naturalHeight, cm = (px) => Math.round((px / 300) * 2.54);
+    $('meta').textContent += ` · ${w}×${h}${S.set === 'print' ? ` · 可清晰印到約 ${cm(w)}×${cm(h)} 公分` : ''}`;
+  }, 250);
 }
-
-let schedTimer = 0;
-let posTimer = 0;
-function go(i, fastRepeat = false) {
-  if (!view.length) { showMessage('No files'); return; }
-  i = Math.max(0, Math.min(view.length - 1, i));
-  if (i === cur) return;
-  if (rows[cur]) rows[cur].classList.remove('cur');
-  cur = i;
-  rows[cur].classList.add('cur');
-  rows[cur].scrollIntoView({ block: 'nearest' });
-  show(view[cur]);
-  markTile();
-  // While a key is held down, don't thrash the preloader on every step.
-  clearTimeout(schedTimer);
-  if (fastRepeat) schedTimer = setTimeout(schedule, 120); else schedule();
-  clearTimeout(posTimer);
-  posTimer = setTimeout(() => fetch('/api/position', { method: 'POST', body: JSON.stringify({ name: view[cur].name }) }), 600);
+function toggleZoom(ev) { // actual pixels, to check sharpness before printing
+  const stage = $('stage'), img = stage.querySelector('img');
+  if (!img || img.classList.contains('soft')) return;
+  const r = img.getBoundingClientRect();
+  const fx = ev ? (ev.clientX - r.left) / r.width : 0.5, fy = ev ? (ev.clientY - r.top) / r.height : 0.5;
+  if (stage.classList.toggle('zoom')) {
+    img.style.width = `${img.naturalWidth / devicePixelRatio}px`;
+    stage.scrollTo(fx * img.offsetWidth - stage.clientWidth / 2, fy * img.offsetHeight - stage.clientHeight / 2);
+  } else img.style.width = '';
 }
+$('stage').onclick = (ev) => { if (ev.target.tagName === 'IMG') toggleZoom(ev); };
 
-// ================= stash / save =================
-function setStash(f, on) {
-  if (f.saved) { toast('Already in the target folder'); return; }
-  if (on === stash.has(f.name)) return;
-  if (on) stash.add(f.name); else stash.delete(f.name);
-  paintRow(f);
-  renderStash();
-  if (view[cur] === f) {
-    show(f);
-    const st = $('stage');
-    st.classList.remove('flash'); void st.offsetWidth;
-    if (on) st.classList.add('flash');
-  }
-  fetch('/api/stash', { method: 'POST', body: JSON.stringify({ name: f.name, on }) })
-    .catch(() => toast('Could not save stash state', true));
+function message(title, text) {
+  const d = el('div', 'empty');
+  d.append(el('b', '', title), text);
+  $('stage').replaceChildren(d);
 }
-
-async function commit() {
-  if (!stash.size) { toast('Nothing stashed'); return; }
-  const btn = $('commitBtn');
-  btn.disabled = true;
-  toast(`Copying ${stash.size} file(s)…`);
-  try {
-    const { results } = await fetch('/api/commit', { method: 'POST' }).then((r) => r.json());
-    const copied = results.filter((r) => r.status === 'copied').length;
-    const errors = results.filter((r) => r.status === 'error');
-    await fetchState();
-    const byName = new Map(all.map((f) => [f.name, f]));
-    view = view.map((f) => byName.get(f.name) || f);
-    view.forEach((f) => paintRow(f));
-    renderStash();
-    renderSaved();
-    show(view[cur]);
-    toast(errors.length ? `Copied ${copied}, ${errors.length} failed: ${errors[0].error}` : `已儲存並確認 ${copied} 個檔案（右鍵縮圖可在${FILE_MANAGER}中查看）`, !!errors.length);
-  } catch (err) {
-    toast(`Save failed: ${err.message}`, true);
-  }
-  btn.disabled = !stash.size;
+function stopVideo() {
+  const v = $('stage').querySelector('video');
+  if (v) { v.dataset.dead = 1; v.pause(); v.removeAttribute('src'); v.load(); }
 }
-
-// ================= right pane =================
-function tile(which, name, thumbUrl, isVideo, onClick, onRemove) {
-  const t = document.createElement('div');
-  t.className = 'tile';
-  t.dataset.name = name;
-  t.dataset.which = which; // 'src' = stashed (still only in the input folder), 'dst' = in the output folder
-  t.title = name;
-  t.innerHTML = `<img loading="lazy" alt="">${isVideo ? '<span class="vid">▶</span>' : ''}`;
-  t.querySelector('img').src = thumbUrl;
-  t.onclick = onClick;
-  if (onRemove) {
-    const x = document.createElement('button');
-    x.className = 'x';
-    x.textContent = '×';
-    x.title = 'Unstash';
-    x.onclick = (ev) => { ev.stopPropagation(); onRemove(); };
-    t.appendChild(x);
-  }
-  return t;
+function showEmpty() {
+  stopVideo();
+  if (S.missing) message(S.source ? '找不到上次的資料夾' : '選擇要整理的照片', S.source ? '硬碟可能沒接上。接上後按 ↻，或重新選擇。' : '按上方的「選擇資料夾…」，或用「選擇照片…」挑一段範圍。');
+  else message('這裡沒有照片', filter === 'all' ? '這個資料夾沒有照片或影片。' : '左側點「全部」可以回到所有照片。');
+  for (const id of ['pill', 'reveal', 'trash']) $(id).hidden = true;
+  $('fname').textContent = $('meta').textContent = '';
 }
-
-function jumpTo(name) {
-  let i = view.findIndex((f) => f.name === name);
-  if (i < 0) { setFilter('all', name); return; }
-  go(i);
+function showVideo(f) {
+  const v = el('video');
+  v.controls = v.playsInline = v.autoplay = true;
+  let fell = false;
+  const fallback = async () => { // the browser can't decode it (HEVC): the server converts it once
+    if (v.dataset.dead) return;
+    if (fell) return message('無法播放這部影片', f.name);
+    fell = true;
+    message('正在轉換影片…', '瀏覽器不支援這個格式，只有第一次需要等待。');
+    try {
+      const { url } = await api('/api/transcode', { name: f.name });
+      if (view[cur] !== f) return;
+      v.src = url;
+      $('stage').replaceChildren(v);
+    } catch { if (view[cur] === f) message('無法播放這部影片', f.name); }
+  };
+  v.onloadedmetadata = () => {
+    if (!v.videoWidth) return fallback();
+    if (view[cur] === f) $('meta').textContent += ` · ${Math.floor(v.duration / 60)}:${pad(Math.round(v.duration % 60))} · ${v.videoWidth}×${v.videoHeight}`;
+  };
+  v.onerror = fallback;
+  v.src = fileUrl('media', f);
+  $('stage').replaceChildren(v);
 }
-
-function renderStash() {
-  const names = [...stash].sort();
-  $('stashCount').textContent = names.length;
-  $('commitBtn').disabled = !names.length;
-  $('stashGrid').replaceChildren(...names.map((n) => {
-    const f = all.find((x) => x.name === n);
-    return tile('src', n, thumbUrl('src', n), f && f.kind === 'video', () => jumpTo(n), () => f && setStash(f, false));
-  }));
-  markTile();
+function renderPill() {
+  const t = tagOf(view[cur]);
+  $('pill').hidden = !t;
+  if (t) { $('pill').textContent = t.name; $('pill').style.background = t.color; }
 }
-
-function renderSaved() {
-  $('savedCount').textContent = target.length;
-  const byKey = new Map(all.map((f) => [f.key, f]));
-  $('savedGrid').replaceChildren(...target.map((t) => {
-    const src = byKey.get(t.key);
-    return tile('dst', t.name, thumbUrl('dst', t.name), t.kind === 'video', () => src ? jumpTo(src.name) : toast('Not in the source folder'));
-  }));
-}
-
-function markTile() {
+function renderInfo() {
   const f = view[cur];
-  document.querySelectorAll('.tile.cur').forEach((t) => t.classList.remove('cur'));
+  renderPill();
+  $('fname').textContent = f.name;
+  $('meta').textContent = `${dayOf(f.time)} ${timeOf(f.time)} · ${fmtSize(f.size)} · ${cur + 1} / ${view.length}`;
+  $('reveal').hidden = false;
+  $('trash').hidden = !S.mac;
+}
+let slow = 0, posTimer = 0;
+function go(i, repeat) {
+  i = Math.max(0, Math.min(view.length - 1, i));
+  if (i === cur || !view[i]) return;
+  cells[cur]?.classList.remove('cur');
+  cur = i;
+  cells[cur].classList.add('cur');
+  cells[cur].scrollIntoView({ block: 'nearest' });
+  const f = view[cur];
+  stopVideo();
+  clearTimeout(sharpen);
+  $('stage').classList.remove('zoom');
+  for (const img of images.values()) img.style.width = '';
+  renderInfo();
+  if (f.kind === 'video') showVideo(f); else showImage(f);
+  clearTimeout(slow);
+  slow = setTimeout(preload, repeat ? 150 : 0); // don't thrash while a key is held down
+  clearTimeout(posTimer);
+  posTimer = setTimeout(() => api('/api/position', { name: f.name }).catch(() => {}), 600);
+}
+
+// ================= tagging =================
+const setTag = guard(async (tag) => {
+  const f = view[cur];
   if (!f) return;
-  document.querySelectorAll('.tile').forEach((t) => {
-    if (t.dataset.name === f.name || t.dataset.name.startsWith(f.key)) t.classList.add('cur');
+  const next = () => { if (tag && S.advance) go(cur + 1); };
+  if ((S.assigned[f.name] || null) === tag) return next();
+  const before = S.assigned[f.name];
+  const put = (id) => { if (id) S.assigned[f.name] = id; else delete S.assigned[f.name]; paint(f); renderSide(); renderPill(); };
+  put(tag);
+  next();
+  try { await api('/api/tag', { name: f.name, tag }); } catch (e) { put(before); throw e; }
+});
+
+// ================= confirm dialog (transfer + trash) =================
+let busy = false;
+function ask({ title, yes, red, modes, render, run }) {
+  $('cTitle').textContent = title;
+  $('cMode').hidden = !modes;
+  $('cYes').className = `primary${red ? ' red' : ''}`;
+  $('cYes').disabled = $('cNo').disabled = false;
+  $('cProg').hidden = true;
+  let mode = S.mode;
+  const draw = () => {
+    for (const b of $('cMode').children) b.classList.toggle('on', b.dataset.m === mode);
+    $('cSub').textContent = render(mode);
+    $('cYes').textContent = yes(mode);
+  };
+  for (const b of $('cMode').children) b.onclick = () => { if (!busy) { mode = b.dataset.m; draw(); } };
+  $('cNo').onclick = () => $('confirm').close();
+  $('cYes').onclick = async () => {
+    if (busy) return;
+    busy = true;
+    $('cYes').disabled = $('cNo').disabled = true;
+    $('cProg').hidden = false;
+    $('cProg').removeAttribute('value');
+    const poll = setInterval(() => api('/api/progress').then((p) => { if (p.total) { $('cProg').max = p.total; $('cProg').value = p.done; } }).catch(() => {}), 400);
+    try { await run(mode); } catch (e) { toast(e.message, true); }
+    clearInterval(poll);
+    busy = false;
+    $('confirm').close();
+    await load().catch((e) => toast(e.message, true));
+  };
+  draw();
+  $('confirm').showModal();
+  $('cYes').focus();
+}
+$('confirm').addEventListener('cancel', (e) => { if (busy) e.preventDefault(); });
+
+function askTransfer() {
+  const plan = {};
+  for (const t of S.tags) { const n = namesOf(t.id); if (n.length) plan[t.id] = n; }
+  const total = Object.values(plan).flat().length;
+  if (!total) return;
+  $('cList').replaceChildren(...S.tags.filter((t) => plan[t.id]).map((t) => {
+    const l = el('div', 'line'), dot = el('span', 'dot'), d = el('div', '', t.name);
+    dot.style.background = t.color;
+    d.append(el('small', '', t.path + (t.exists ? '' : '（會建立新資料夾）')));
+    l.append(dot, d, el('b', '', `${plan[t.id].length} 張`));
+    return l;
+  }));
+  ask({
+    title: `整理 ${total} 張照片？`, modes: true,
+    yes: (m) => (m === 'move' ? `移動 ${total} 張` : `拷貝 ${total} 張`),
+    render: (m) => (m === 'move' ? '照片會從原本的資料夾移到下面的資料夾。' : '原本的照片會留著，另外拷貝一份到下面的資料夾。'),
+    run: async (mode) => {
+      const { results } = await api('/api/transfer', { mode, plan });
+      const n = (s) => results.filter((r) => r.status === s).length;
+      const bad = results.find((r) => r.status === 'error');
+      const same = n('exists') ? `，${n('exists')} 張資料夾裡已經有了（原檔保留）` : '';
+      if (bad) toast(`完成 ${n('done')} 張${same}；${n('error')} 張失敗：${bad.error}`, true);
+      else toast(`已${mode === 'move' ? '移動' : '拷貝'} ${n('done')} 張${same}`);
+    },
   });
 }
 
-// ================= right-click menu (file list + right-pane tiles) =================
-const ctx = $('ctxMenu');
-function closeCtx() { ctx.classList.remove('open'); }
-
-async function reveal(which, name) {
-  closeCtx();
-  try {
-    const r = await fetch('/api/reveal', { method: 'POST', body: JSON.stringify({ which, name }) });
-    const j = await r.json();
-    if (!r.ok) throw new Error(j.error);
-    toast(`已在${FILE_MANAGER}中開啟`);
-  } catch (e) { toast(e.message, true); }
+function askTrash(names) {
+  if (!names.length || !S.mac) return;
+  $('cList').replaceChildren();
+  ask({
+    title: names.length === 1 ? '把這張移到垃圾桶？' : `把 ${names.length} 張移到垃圾桶？`, red: true,
+    yes: () => '移到垃圾桶',
+    render: () => `${names.length === 1 ? `${names[0]}。` : ''}清空垃圾桶之前，都可以從 Mac 的垃圾桶放回原處。`,
+    run: async () => {
+      const r = await api('/api/trash', { names });
+      if (r.failed) toast(`${r.trashed} 張已移到垃圾桶，${r.failed} 張失敗${r.error ? `：${r.error}` : ''}`, true);
+      else toast(`${r.trashed} 張已移到垃圾桶`);
+    },
+  });
 }
 
-// One menu for both panes. which = 'src' (file in the input folder: list rows and stashed tiles)
-// or 'dst' (file in the output folder).
-async function openCtx(ev, which, name) {
-  ev.preventDefault();
-  const inOutput = which === 'dst';
-  const f = inOutput ? null : all.find((x) => x.name === name);
-  ctx.innerHTML = `
-    <div class="ctx-title"></div>
-    <div class="ctx-status">檢查中…</div>
-    <button data-act="reveal">📂 在${FILE_MANAGER}中顯示${inOutput ? '' : '（原始檔）'}</button>
-    <button data-act="revealBackup" hidden>📂 在${FILE_MANAGER}中顯示（備份檔）</button>
-    ${f && !f.saved ? `<button data-act="stash">${stash.has(name) ? '✕ 取消標記' : '★ 標記'}</button>` : ''}`;
-  ctx.querySelector('.ctx-title').textContent = name;
-  ctx.querySelector('[data-act=reveal]').onclick = () => reveal(which, name);
-  const st = ctx.querySelector('[data-act=stash]');
-  if (st) st.onclick = () => { closeCtx(); setStash(f, !stash.has(name)); };
-  // Position inside the viewport.
-  ctx.classList.add('open');
-  const place = () => {
-    ctx.style.left = `${Math.min(ev.clientX, innerWidth - ctx.offsetWidth - 8)}px`;
-    ctx.style.top = `${Math.min(ev.clientY, innerHeight - ctx.offsetHeight - 8)}px`;
-  };
-  place();
-  // Verify on disk, so "saved" is proven rather than assumed.
-  const status = ctx.querySelector('.ctx-status');
-  const set = (cls, text) => { status.className = `ctx-status ${cls}`; status.textContent = text; };
-  try {
-    const info = await fetch(`/api/fileinfo?which=${which}&name=${esc(name)}`).then((r) => r.json());
-    ctx.querySelector('.ctx-title').title = info.path || name;
-    if (!info.exists) return set('bad', '✕ 檔案不存在（可能已被刪除，按 R 重新讀取）');
-    if (inOutput) {
-      if (info.sizeMatches === false) set('bad', `⚠ 大小與來源不同（${fmtSize(info.size)} / 來源 ${fmtSize(info.sourceSize)}）`);
-      else set('ok', `✓ 已存在於輸出資料夾 · ${fmtSize(info.size)}${info.sizeMatches ? ' · 與來源大小一致' : ''}`);
-      return;
-    }
-    if (info.backupName) {
-      const b = ctx.querySelector('[data-act=revealBackup]');
-      b.hidden = false;
-      b.onclick = () => reveal('dst', info.backupName);
-      if (info.sizeMatches) set('ok', `✓ 已備份到輸出資料夾 · ${fmtSize(info.size)} · 大小一致`);
-      else set('bad', `⚠ 備份檔大小不同（${fmtSize(info.backupSize)} / 原檔 ${fmtSize(info.size)}）`);
-    } else if (stash.has(name)) set('warn', `★ 已標記，尚未儲存（按 S 儲存）· ${fmtSize(info.size)}`);
-    else set('', `尚未備份 · ${fmtSize(info.size)}`);
-    place();
-  } catch { set('bad', '無法檢查'); }
+// ================= settings =================
+let draft = null; // { base, tags }
+let waiting = null; // tag whose shortcut is being recorded
+const COLORS = ['#34a853', '#0071e3', '#af52de', '#ff6ba9', '#00a3a3', '#a2845e'];
+function renderSettings() {
+  $('basePath').textContent = draft.base;
+  $('tagRows').replaceChildren(...draft.tags.map((t) => {
+    const r = el('div', 'row');
+    const color = el('input'); color.type = 'color'; color.value = t.color; color.title = '顏色'; color.oninput = () => (t.color = color.value);
+    const key = el('button', `key${waiting === t ? ' wait' : ''}`, waiting === t ? '按一鍵' : keyLabel(t.key));
+    key.type = 'button'; key.title = '點一下，再按想用的鍵（英文字母、數字或 →）';
+    key.onclick = () => { waiting = waiting === t ? null : t; renderSettings(); };
+    const name = el('input'); name.type = 'text'; name.value = t.name; name.placeholder = '標籤名稱'; name.spellcheck = false;
+    const dir = el('button', 'dir'); dir.type = 'button';
+    const showDir = () => { dir.textContent = t.dir ? `📁 ${baseName(t.dir)}` : `📁 ${baseName(draft.base)}/${t.name || '…'}`; dir.title = `${t.dir || `${draft.base}/${t.name}`}\n點一下選擇其他資料夾`; };
+    name.oninput = () => { t.name = name.value; showDir(); };
+    showDir();
+    dir.onclick = guard(async () => {
+      if (t.dir) { t.dir = ''; return showDir(); } // second click goes back to the automatic folder
+      const p = await pick('tag', draft.base);
+      if (p) { t.dir = p; if (!t.name.trim()) t.name = name.value = baseName(p); showDir(); }
+    });
+    const del = el('button', 'del', '✕'); del.type = 'button'; del.title = '刪除這個標籤（不會刪除資料夾）';
+    del.onclick = () => { draft.tags = draft.tags.filter((x) => x !== t); renderSettings(); };
+    r.append(color, key, name, dir, del);
+    return r;
+  }));
 }
-
-$('savedGrid').parentElement.addEventListener('contextmenu', (ev) => {
-  const t = ev.target.closest('.tile');
-  if (t) openCtx(ev, t.dataset.which, t.dataset.name);
-});
-$('list').addEventListener('contextmenu', (ev) => {
-  const r = ev.target.closest('.row');
-  if (r) openCtx(ev, 'src', r.dataset.name);
-});
-$('list').addEventListener('scroll', closeCtx);
-document.addEventListener('mousedown', (ev) => { if (!ctx.contains(ev.target)) closeCtx(); });
-window.addEventListener('keydown', (ev) => { if (ev.key === 'Escape') closeCtx(); });
-window.addEventListener('blur', closeCtx);
-$('savedGrid').parentElement.addEventListener('scroll', closeCtx);
-
-// ================= misc UI =================
-let toastTimer = 0;
-function toast(msg, err = false) {
-  const t = $('toast');
-  t.textContent = msg;
-  t.className = `toast show${err ? ' err' : ''}`;
-  clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => (t.className = 'toast'), 2600);
+function openSettings() {
+  draft = { base: S.base, tags: S.tags.map(({ id, key, name, color, dir }) => ({ id, key, name, color, dir })) };
+  waiting = null;
+  $('setError').textContent = '';
+  renderSettings();
+  $('settings').showModal();
 }
+$('addTag').onclick = () => {
+  const t = { id: '', key: '', name: '', dir: '', color: COLORS[draft.tags.length % COLORS.length] };
+  draft.tags.push(t);
+  waiting = t;
+  renderSettings();
+};
+$('pickBase').onclick = guard(async () => { const p = await pick('base', draft.base); if (p) { draft.base = p; renderSettings(); } });
+$('setCancel').onclick = () => $('settings').close();
+$('setSave').onclick = async () => {
+  try { await api('/api/settings', draft); $('settings').close(); await load(); toast('已儲存'); }
+  catch (e) { $('setError').textContent = e.message; }
+};
 
-function setFilter(f, keepName = view[cur] && view[cur].name) {
-  filter = f;
-  document.querySelectorAll('#filters button').forEach((b) => b.classList.toggle('on', b.dataset.f === f));
-  applyFilter(keepName);
+// ================= Finder =================
+async function pick(what, initial) {
+  $('veil').hidden = false;
+  const open = document.querySelector('dialog[open]');
+  if (open) open.append($('veil')); // a modal dialog covers everything outside it
+  try { return (await api('/api/pick', { what, initial })).path || null; }
+  finally { $('veil').hidden = true; document.body.append($('veil')); }
 }
-document.querySelectorAll('#filters button').forEach((b) => (b.onclick = () => { setFilter(b.dataset.f); b.blur(); }));
-$('commitBtn').onclick = () => { $('commitBtn').blur(); commit(); };
+const pickSource = (what) => guard(async () => { if (await pick(what)) { back = null; await load(); } });
+$('pickFolder').onclick = pickSource('folder');
+$('pickFiles').onclick = pickSource('files');
+$('back').onclick = guard(async () => { await api('/api/open', back); back = null; await load(); });
+$('reload').onclick = guard(async () => { await load(); toast('已重新讀取'); });
+for (const f of document.forms) f.onsubmit = (e) => e.preventDefault(); // Enter in a text field must not close a dialog
+$('editTags').onclick = openSettings;
+for (const b of $('kinds').children) b.onclick = () => { kind = b.dataset.k; build(view[cur]?.name, view[cur]); };
+$('advance').onchange = guard(async () => { S.advance = $('advance').checked; await api('/api/advance', { on: S.advance }); });
+$('apply').onclick = askTransfer;
+$('bulkTrash').onclick = () => askTrash(bulkNames());
+$('trash').onclick = () => view[cur] && askTrash([view[cur].name]);
+$('reveal').onclick = guard(async () => { await api('/api/reveal', { name: view[cur].name }); });
 
+// ================= keyboard =================
+// Letters are read from the physical key, so shortcuts also work while a Chinese input method is on.
+function shortcutOf(ev) {
+  const m = /^(?:Key([A-Z])|(?:Digit|Numpad)(\d))$/.exec(ev.code);
+  return m ? (m[1] || m[2]).toLowerCase() : ev.key === 'ArrowRight' ? 'ArrowRight' : '';
+}
 window.addEventListener('keydown', (ev) => {
-  if (FolderDialog.isOpen() || ev.ctrlKey || ev.altKey || ev.metaKey) return;
-  const f = view[cur];
-  const video = $('stage').querySelector('video');
-  let handled = true;
-  switch (ev.key) {
-    case 'ArrowDown': case 'j': go(cur + 1, ev.repeat); break;
-    case 'ArrowUp': case 'k': go(cur - 1, ev.repeat); break;
-    case 'PageDown': go(cur + 10, ev.repeat); break;
-    case 'PageUp': go(cur - 10, ev.repeat); break;
-    case 'Home': go(0); break;
-    case 'End': go(view.length - 1); break;
-    case 'ArrowRight': if (f && !ev.repeat) setStash(f, true); break;
-    case 'ArrowLeft': if (f && !ev.repeat) setStash(f, false); break;
-    case ' ': if (video) (video.paused ? video.play() : video.pause()); break;
-    case 'm': case 'M':
-      muted = !muted;
-      if (video) video.muted = muted;
-      toast(muted ? 'Muted' : 'Sound on');
-      break;
-    case 's': case 'S': if (!ev.repeat) commit(); break;
-    case 'r': case 'R': if (!ev.repeat) refresh(); break;
-    default: handled = false;
-  }
-  if (handled) { ev.preventDefault(); ev.stopPropagation(); }
-}, true); // capture: beat the <video> element's own arrow-key seeking
-
-// Clicking video controls moves focus into the video; give it back so arrows keep working.
-document.addEventListener('mouseup', () => setTimeout(() => {
-  if (document.activeElement && document.activeElement !== document.body) document.activeElement.blur();
-}, 0));
-
-// ================= folders =================
-let lastState = null;
-
-// Show the last two path segments in the header chips; the full path is in the tooltip.
-function showDirs(s) {
-  const short = (p) => {
-    if (!p) return '（未選擇）';
-    const parts = p.split(SEP).filter(Boolean);
-    return parts.length > 2 ? `…${SEP}` + parts.slice(-2).join(SEP) : p;
-  };
-  $('srcPath').textContent = short(s.sourceDir);
-  $('dstPath').textContent = short(s.targetDir);
-  $('srcChip').title = `輸入資料夾：${s.sourceDir || '未選擇'}\n點擊更換`;
-  $('dstChip').title = `輸出資料夾：${s.targetDir || '未選擇'}\n點擊更換`;
-}
-
-async function chooseFolders(focus = 'source', required = false) {
-  const s = lastState || {};
-  const applied = await FolderDialog.open({ sourceDir: s.sourceDir, targetDir: s.targetDir, recent: s.recent, defaults: s.defaults, required, focus });
-  if (applied) await load();
-}
-$('srcChip').onclick = () => { $('srcChip').blur(); chooseFolders('source'); };
-$('dstChip').onclick = () => { $('dstChip').blur(); chooseFolders('target'); };
-
-// (Re)load everything for the current folders. Also used after switching folders.
-async function load() {
-  for (const e of [...cache.values()]) evict(e);
-  $('stage').replaceChildren();
-  cur = -1; view = []; rows = [];
-  vSent = ''; // folders may have changed: resend the video prefetch list
-  const s = await fetchState();
-  if (s.needsSetup) {
-    showMessage('請先選擇輸入 / 輸出資料夾');
-    return chooseFolders('source', true);
-  }
-  renderStash();
-  renderSaved();
-  applyFilter(s.last);
-}
-
-// Re-read both folders (e.g. after deleting originals in Explorer). Stays on the current file,
-// or the next later one if it was deleted, and keeps whatever is already preloaded.
-let refreshing = false;
-async function refresh() {
-  if (refreshing) return;
-  refreshing = true;
-  $('refreshBtn').classList.add('spin');
-  try {
-    const keep = view[cur] && view[cur].name;
-    const before = all.length;
-    const s = await fetchState();
-    if (s.needsSetup) { await load(); return; }
-    const byName = new Map(all.map((f) => [f.name, f]));
-    for (const e of [...cache.values()]) {
-      if (byName.has(e.f.name)) e.f = byName.get(e.f.name); // rebind to the fresh file object
-      else evict(e);
+  if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
+  if ($('settings').open && waiting) {
+    ev.preventDefault(); ev.stopPropagation();
+    if (ev.key === 'Escape') waiting = null;
+    else {
+      const k = shortcutOf(ev);
+      if (!k) { $('setError').textContent = '請用英文字母、數字或 →'; return; }
+      const other = draft.tags.find((t) => t !== waiting && t.key === k);
+      if (other) { $('setError').textContent = `${keyLabel(k)} 已經給「${other.name}」用了`; return; }
+      waiting.key = k; waiting = null; $('setError').textContent = '';
     }
-    renderStash();
-    renderSaved();
-    applyFilter(keep);
-    const diff = all.length - before;
-    toast(`已重新讀取：${all.length} 個檔案${diff ? `（${diff > 0 ? '+' : ''}${diff}）` : '（沒有變化）'}`);
-  } catch (e) {
-    toast(`重新讀取失敗：${e.message}`, true);
-  } finally {
-    refreshing = false;
-    $('refreshBtn').classList.remove('spin');
+    return renderSettings();
   }
-}
-$('refreshBtn').onclick = () => { $('refreshBtn').blur(); refresh(); };
+  if (document.querySelector('dialog[open]') || !$('veil').hidden) return;
+  const video = $('stage').querySelector('video');
+  const tag = S.tags.find((t) => t.key === shortcutOf(ev));
+  if (video && ev.shiftKey && /^Arrow(Left|Right)$/.test(ev.key)) video.currentTime += ev.key === 'ArrowLeft' ? -3 : 3;
+  else if (ev.key === 'ArrowDown') go(cur + 1, ev.repeat);
+  else if (ev.key === 'ArrowUp') go(cur - 1, ev.repeat);
+  else if (ev.key === 'PageDown') go(cur + 10, ev.repeat);
+  else if (ev.key === 'PageUp') go(cur - 10, ev.repeat);
+  else if (ev.key === 'Home') go(0);
+  else if (ev.key === 'End') go(view.length - 1);
+  else if (ev.key === 'ArrowLeft') setTag(null);
+  else if (ev.key === ' ') { if (video) (video.paused ? video.play().catch(() => {}) : video.pause()); else toggleZoom(); }
+  else if (ev.key === 'Backspace' || ev.key === 'Delete') { if (!ev.repeat && view[cur]) askTrash([view[cur].name]); }
+  else if (tag) { if (!ev.repeat) setTag(tag.id); }
+  else return;
+  ev.preventDefault(); ev.stopPropagation();
+}, true); // capture: beat the <video> element's own arrow keys
+// Clicking a button or video moves focus there; give it back so the space bar keeps meaning "play".
+document.addEventListener('mouseup', () => setTimeout(() => { if (!document.querySelector('dialog[open]')) document.activeElement?.blur(); }, 0));
 
-// ================= boot =================
-load().catch((e) => showMessage(`Failed to start: ${e.message}`));
+load().catch((e) => message('無法啟動', e.message));

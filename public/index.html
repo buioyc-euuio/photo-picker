@@ -4,121 +4,78 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Photo Picker</title>
+  <link rel="icon" href="data:,">
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
-  <header>
-    <div class="brand">Photo Picker</div>
-    <div class="dirs">
-      <button class="dir-chip" id="srcChip" title="更換輸入資料夾"><b>輸入</b><span id="srcPath">—</span></button>
-      <span class="arrow">→</span>
-      <button class="dir-chip" id="dstChip" title="更換輸出資料夾"><b>輸出</b><span id="dstPath">—</span></button>
-      <button class="refresh-btn" id="refreshBtn" title="重新讀取輸入 / 輸出資料夾（R）"><span class="ri">⟳</span> 重新讀取 <kbd>R</kbd></button>
+  <aside class="sidebar">
+    <h1>Photo Picker</h1>
+    <div class="seg" id="sets"></div>
+    <nav id="filters"></nav>
+    <div class="kinds" id="kinds"><button data-k="all">全部</button><button data-k="image">照片</button><button data-k="video">影片</button></div>
+    <div class="side-head"><span>標籤</span><button class="link" id="editTags">編輯…</button></div>
+    <nav id="tags"></nav>
+    <div class="side-foot">
+      <label class="hint check"><input type="checkbox" id="advance"> 標記後跳到下一張</label>
+      <div class="hint"><kbd>↑</kbd><kbd>↓</kbd> 上一張 / 下一張</div>
+      <div class="hint"><kbd>←</kbd> 取消標籤</div>
+      <div class="hint"><kbd>空白鍵</kbd> 播放 / 放大檢查</div>
+      <div class="hint"><kbd>⇧←</kbd><kbd>⇧→</kbd> 影片快轉 3 秒</div>
+      <div class="hint"><kbd>⌫</kbd> 移到垃圾桶</div>
     </div>
-    <div class="spacer"></div>
-    <div class="keys">
-      <span><kbd>↑</kbd><kbd>↓</kbd> 上一張 / 下一張</span>
-      <span><kbd>→</kbd> 標記</span>
-      <span><kbd>←</kbd> 取消標記</span>
-      <span><kbd>Space</kbd> 播放 / 暫停</span>
-      <span><kbd>S</kbd> 儲存標記</span>
-    </div>
+  </aside>
+
+  <header class="toolbar">
+    <button id="back" hidden>‹ 返回</button>
+    <button id="pickFolder">選擇資料夾…</button>
+    <button id="pickFiles">選擇照片…</button>
+    <div class="where"><b id="srcName"></b><span id="srcInfo"></span></div>
+    <button id="reload" title="重新讀取" aria-label="重新讀取">↻</button>
+    <button id="bulkTrash" class="danger" hidden></button>
+    <button id="apply" class="primary" disabled>開始整理</button>
   </header>
 
-  <main>
-    <section class="browser">
-      <aside class="list-pane">
-        <div class="filters" id="filters">
-          <button data-f="all" class="on">All</button>
-          <button data-f="image">Photos</button>
-          <button data-f="video">Videos</button>
-          <button data-f="unsaved">Unsaved</button>
-        </div>
-        <div class="list" id="list" tabindex="-1"></div>
-        <div class="list-foot" id="listFoot"></div>
-      </aside>
+  <div class="strip" id="strip"></div>
 
-      <div class="viewer">
-        <div class="stage" id="stage"></div>
-        <div class="info">
-          <span class="badge" id="badge"></span>
-          <span class="fname" id="fname"></span>
-          <span class="meta" id="meta"></span>
-        </div>
-      </div>
-    </section>
-
-    <section class="saved-pane">
-      <div class="saved-head">
-        <h2>Stashed <span class="count" id="stashCount">0</span></h2>
-        <button id="commitBtn" class="primary" disabled>Save to folder <kbd>S</kbd></button>
-      </div>
-      <div class="grid" id="stashGrid"></div>
-      <div class="saved-head">
-        <h2>In folder <span class="count" id="savedCount">0</span></h2>
-      </div>
-      <div class="grid" id="savedGrid"></div>
-    </section>
+  <main class="viewer">
+    <div class="stage" id="stage"></div>
+    <footer class="info">
+      <span class="pill" id="pill" hidden></span>
+      <span class="fname" id="fname"></span>
+      <span class="meta" id="meta"></span>
+      <button id="reveal" hidden></button>
+      <button id="trash" class="danger" hidden>移到垃圾桶</button>
+    </footer>
   </main>
 
-  <div class="toast" id="toast"></div>
-  <div class="ctx" id="ctxMenu"></div>
-
-  <div class="fd-backdrop" id="folderDlg">
-    <div class="fd" role="dialog" aria-labelledby="fdTitle">
-      <h2 id="fdTitle">選擇資料夾</h2>
-      <p class="fd-note" id="fdNote"></p>
-
-      <label class="fd-field">
-        <span class="fd-label">輸入資料夾<small>要瀏覽的照片 / 影片</small></span>
-        <input id="fSource" spellcheck="false" placeholder="例如 D:\美國第四周0714-0720（可直接貼上路徑）">
-        <button type="button" class="fd-native" title="用 Windows 內建的選擇資料夾視窗（跟檔案總管一樣）">📂 Windows 選擇…</button>
-      </label>
-      <label class="fd-field">
-        <span class="fd-label">輸出資料夾<small>按 → 標記、按 S 複製到這裡</small></span>
-        <input id="fTarget" spellcheck="false" placeholder="例如 E:\美國之旅照片萃取\oceanside">
-        <button type="button" class="fd-native" title="用 Windows 內建的選擇資料夾視窗（跟檔案總管一樣）">📂 Windows 選擇…</button>
-      </label>
-
-      <div class="fd-browser">
-        <div class="fd-bar">
-          <button type="button" id="fdUp" title="上一層">↑ 上一層</button>
-          <div class="fd-crumbs" id="fdCrumbs"></div>
-        </div>
-        <div class="fd-list" id="fdList"></div>
-        <div class="fd-foot">
-          <span id="fdCount"></span>
-          <span class="fd-mkdir" id="fdMkdir" hidden>
-            <input id="fdNewName" placeholder="新資料夾名稱" spellcheck="false">
-            <button type="button" id="fdMkdirBtn">＋ 新增</button>
-          </span>
-          <button type="button" class="primary" id="fdPick">選擇此資料夾作為 <span id="fdFor">輸入資料夾</span></button>
-        </div>
+  <dialog id="settings">
+    <form method="dialog">
+      <h2>標籤與快速鍵</h2>
+      <p class="sub">標籤名稱就是資料夾名稱。資料夾會在開始整理時才建立。</p>
+      <div id="tagRows"></div>
+      <button type="button" class="link" id="addTag">＋ 新增標籤</button>
+      <div class="base">
+        <div><b>資料夾放在</b><span id="basePath"></span></div>
+        <button type="button" id="pickBase">更改…</button>
       </div>
+      <p class="error" id="setError"></p>
+      <div class="actions"><button type="button" id="setCancel">取消</button><button type="button" class="primary" id="setSave">儲存</button></div>
+    </form>
+  </dialog>
 
-      <div class="fd-recent-wrap" hidden>
-        <div class="fd-label-sm">最近使用</div>
-        <div class="fd-recent" id="fdRecent"></div>
-      </div>
+  <dialog id="confirm">
+    <form method="dialog">
+      <h2 id="cTitle"></h2>
+      <div class="seg" id="cMode"><button type="button" data-m="move">移動</button><button type="button" data-m="copy">拷貝</button></div>
+      <p class="sub" id="cSub"></p>
+      <div id="cList"></div>
+      <progress id="cProg" value="0" max="1" hidden></progress>
+      <div class="actions"><button type="button" id="cNo">取消</button><button type="button" class="primary" id="cYes"></button></div>
+    </form>
+  </dialog>
 
-      <div class="fd-defaults">
-        <div class="fd-label-sm">預設資料夾（每次啟動自動開啟）</div>
-        <div class="fd-def-paths" id="fdDefPaths"></div>
-        <div class="fd-def-btns">
-          <button type="button" id="fdUseDef">↺ 使用預設</button>
-          <button type="button" id="fdSaveDef">★ 把上面兩個設為預設</button>
-        </div>
-      </div>
-
-      <div class="fd-error" id="fdError"></div>
-      <div class="fd-actions">
-        <button type="button" id="fdCancel">取消</button>
-        <button type="button" class="primary" id="fdApply">套用</button>
-      </div>
-    </div>
-  </div>
-
-  <script src="folders.js"></script>
+  <div class="veil" id="veil" hidden>請在 Finder 視窗中選擇…<small>如果沒看到，可能在瀏覽器後面</small></div>
+  <div class="toast" id="toast" role="status"></div>
   <script src="app.js"></script>
 </body>
 </html>

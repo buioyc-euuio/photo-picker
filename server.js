@@ -254,7 +254,7 @@ async function openSources(list) {
 }
 // A chosen folder brings its subfolders along: every one that holds photos becomes a source of its own.
 // Tag folders inside it are left out (already sorted), and so are hidden folders and macOS packages.
-const MAX_FOLDERS = 300;
+
 const PACKAGE = /\.(app|photoslibrary|photolibrary|aplibrary|lrdata|bundle|fcpbundle|imovielibrary)$/i;
 async function withSubfolders(root) {
   const tagDirs = new Set(config.sets.flatMap((s) => s.tags.map((t) => path.resolve(tagDir(t)).toLowerCase())));
@@ -262,7 +262,7 @@ async function withSubfolders(root) {
   const visit = async (dir) => {
     const list = await fsp.readdir(dir, { withFileTypes: true }).catch(() => []); // no permission: skip it
     if (list.some((e) => !e.isDirectory() && !e.name.startsWith('.') && (kindOf(e.name) || isHeic(e.name)))) found.push(dir);
-    if (found.length > MAX_FOLDERS) throw new Error(`「${path.basename(root) || root}」裡有超過 ${MAX_FOLDERS} 個照片資料夾，請選小一點的範圍`);
+
     const subs = list.filter((e) => e.isDirectory() && !PACKAGE.test(e.name) && !/^([.$]|System Volume Information$)/.test(e.name))
       .map((e) => path.join(dir, e.name)).filter((p) => !tagDirs.has(p.toLowerCase()))
       .sort((a, b) => a.localeCompare(b, 'zh-Hant', { numeric: true }));

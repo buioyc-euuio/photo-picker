@@ -26,11 +26,12 @@ async function api(url, body) {
 }
 // f.key identifies a photo ("<folder id>/<name>"); f.name is only for showing, two folders can share it.
 const fileUrl = (kind, f) => `/${kind}?t=${f.time}-${f.size}&key=${encodeURIComponent(f.key)}`;
-const sourceOf = (f) => S.sources.find((s) => s.id === f.src);
+let sourceAt = new Map(); // source id -> its position in S.sources; a lookup, because there can be thousands
+const sourceOf = (f) => S.sources[sourceAt.get(f.src)];
 const ORDER = {
   old: (a, b) => a.time - b.time || a.name.localeCompare(b.name, 'en') || a.key.localeCompare(b.key),
   new: (a, b) => ORDER.old(b, a),
-  folder: (a, b) => S.sources.findIndex((s) => s.id === a.src) - S.sources.findIndex((s) => s.id === b.src) || ORDER.old(a, b),
+  folder: (a, b) => sourceAt.get(a.src) - sourceAt.get(b.src) || ORDER.old(a, b),
 };
 const order = () => (S.sort === 'folder' && S.sources.length < 2 ? ORDER.old : ORDER[S.sort] || ORDER.old);
 const tagById = (id) => S.tags.find((t) => t.id === id);
@@ -61,6 +62,7 @@ async function load() {
   }));
   if (filter !== 'all' && filter !== 'none' && !tagById(filter)) filter = 'all';
   if (oldSrc !== S.srcId) { filter = 'all'; from = ''; images.clear(); }
+  sourceAt = new Map(S.sources.map((s, i) => [s.id, i]));
   S.files.sort(order());
   $('pickFiles').hidden = !S.mac && !S.win;
   BIN = S.win ? '資源回收筒' : '垃圾桶';
@@ -113,6 +115,7 @@ function build(keep, near) {
   if (i < 0 && near) i = view.findIndex((f) => order()(f, near) >= 0); // current photo is gone: the next one
   if (i < 0 && near) i = view.length - 1;
   cur = -1;
+  renderSources();
   renderSide();
   if (view.length) go(Math.max(0, i)); else showEmpty();
 }
@@ -141,15 +144,22 @@ function sourceItem(s, n) {
   d.onclick = () => { from = from === s.id ? '' : s.id; build(view[cur]?.key, view[cur]); }; // click again: all folders
   return d;
 }
+function renderSources() { // not part of renderSide: tagging doesn't change it, and there can be thousands
+  const n = new Map();
+  for (const f of S.files) if (kind === 'all' || f.kind === kind) n.set(f.src, (n.get(f.src) || 0) + 1);
+  const box = $('sources'), top = box.scrollTop;
+  $('sourceBox').hidden = S.sources.length < 2;
+  box.replaceChildren(...S.sources.map((s) => sourceItem(s, n.get(s.id) || 0)));
+  box.scrollTop = top;
+}
 function renderSide() {
   const tagged = Object.keys(S.assigned).length;
-  const ofKind = S.files.filter((f) => kind === 'all' || f.kind === kind);
-  const shown = ofKind.filter((f) => !from || f.src === from);
-  $('sourceBox').hidden = S.sources.length < 2;
-  $('sources').replaceChildren(...S.sources.map((s) => sourceItem(s, ofKind.filter((f) => f.src === s.id).length)));
+  const shown = S.files.filter((f) => (kind === 'all' || f.kind === kind) && (!from || f.src === from));
+  const count = {};
+  for (const f of shown) { const t = S.assigned[f.key]; if (t) count[t] = (count[t] || 0) + 1; }
   $('filters').replaceChildren(sideItem('all', '全部', shown.length), sideItem('none', '未標記', shown.filter((f) => !S.assigned[f.key]).length));
   $('tags').replaceChildren(...S.tags.flatMap((t) => {
-    const out = [sideItem(t.id, t.name, shown.filter((f) => S.assigned[f.key] === t.id).length, t)];
+    const out = [sideItem(t.id, t.name, count[t.id] || 0, t)];
     if (t.count) {
       const b = el('button', 'link dest', `📁 資料夾裡有 ${t.count}`);
       b.title = `瀏覽 ${t.path}`;

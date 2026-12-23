@@ -34,7 +34,7 @@ const has = (...p) => fs.existsSync(path.join(T, ...p));
 
   const server = spawn(process.execPath, [path.join(__dirname, '..', 'server.js'), path.join(T, 'config.json')], { stdio: ['ignore', 'pipe', 'inherit'] });
   try {
-    await new Promise((res, rej) => { server.stdout.on('data', (d) => /running at/.test(d) && res()); server.on('exit', (c) => rej(new Error(`server exited ${c}`))); });
+    await new Promise((res, rej) => { server.stdout.on('data', (d) => { if (/\[drop\]/.test(d)) console.log(String(d).trim()); if (/running at/.test(d)) res(); }); server.on('exit', (c) => rej(new Error(`server exited ${c}`))); });
     ok('blocks other websites', (await api('/api/open', { path: SRC }, { Origin: 'https://evil.example' })).http === 403);
     const open = (...dirs) => api('/api/open', { sources: dirs.map((p) => ({ path: p })) });
     await open(SRC);
@@ -112,9 +112,10 @@ const has = (...p) => fs.existsSync(path.join(T, ...p));
     const D1 = path.join(T, '拖曳 一'), D2 = path.join(T, '拖曳 二');
     for (const [d, n, body] of [[D1, 'd1.jpg', 'one'], [D2, 'd2.jpg', 'two!'], [D2, 'd3.jpg', 'three']]) { fs.mkdirSync(d, { recursive: true }); fs.writeFileSync(path.join(d, n), body); }
     const drag = (...paths) => MAC && execFileSync('/usr/bin/osascript', ['-l', 'JavaScript', '-e', `ObjC.import('AppKit');
-      function run(a) { const pb = $.NSPasteboard.pasteboardWithName('Apple CFPasteboard drag'); pb.clearContents; pb.writeObjects($(a.map((p) => $.NSURL.fileURLWithPath(p)))); }`, ...paths], { stdio: 'ignore' });
+      function run(a) { const pb = $.NSPasteboard.pasteboardWithName('Apple CFPasteboard drag'); pb.clearContents; const ok = pb.writeObjects($(a.map((p) => $.NSURL.fileURLWithPath(p)))); return 'wrote ' + ok + ', items ' + pb.pasteboardItems.count; }`, ...paths], { stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim();
     const names = async () => (await api('/api/state')).files.map((f) => f.name).sort().join();
-    drag(D1, D2);
+    const wrote = drag(D1, D2);
+    if (wrote) console.log('drag pasteboard:', wrote);
     r = await api('/api/drop', { folders: [{ name: '拖曳 一', sample: ['d1.jpg'] }, { name: '拖曳 二', sample: ['d2.jpg', 'd3.jpg'] }] });
     ok('dropping two folders opens both', r.paths?.join() === [D1, D2].join() && (await names()) === 'd1.jpg,d2.jpg,d3.jpg', r);
     drag(D1, path.join(D2, 'd3.jpg'));

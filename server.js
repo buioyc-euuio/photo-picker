@@ -321,9 +321,16 @@ async function apiDrop({ folders = [], files = [] }) {
   if (!Array.isArray(folders) || !Array.isArray(files) || !(folders.length + files.length)
     || !folders.every((f) => f && str(f.name) && Array.isArray(f.sample) && f.sample.every(str)) || !files.every((f) => f && str(f.name))) throw new Error('bad request');
   if (IS_MAC) {
-    const paths = JSON.parse(await run('/usr/bin/osascript', ['-l', 'JavaScript', '-e', MAC_DRAG], { timeout: 5000 }));
     const names = (list) => list.map((n) => n.normalize('NFC')).sort().join('/');
-    if (names(paths.map((p) => path.basename(p))) !== names([...folders, ...files].map((f) => f.name))) throw new Error('讀不到拖曳的位置，請從 Finder 拖曳，或按「選擇資料夾…」');
+    const wanted = names([...folders, ...files].map((f) => f.name));
+    let paths;
+    for (let tries = 1; ; tries++) { // the pasteboard can lag a moment behind the drop
+      paths = JSON.parse(await run('/usr/bin/osascript', ['-l', 'JavaScript', '-e', MAC_DRAG], { timeout: 5000 }));
+      if (names(paths.map((p) => path.basename(p))) === wanted) break;
+      console.log(`[drop] try ${tries}: expected ${folders.length + files.length} items, the pasteboard has ${paths.length}`);
+      if (tries === 4) throw new Error('讀不到拖曳的位置，請從 Finder 拖曳，或按「選擇資料夾…」');
+      await new Promise((r) => setTimeout(r, 250));
+    }
     const dirs = [], single = [];
     for (const p of paths) ((await isDir(p)) ? dirs : single).push(p);
     await openPaths(dirs, single);

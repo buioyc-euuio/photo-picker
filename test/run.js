@@ -7,8 +7,9 @@ const SRC = path.join(T, '旅行 照片'), PORT = 8790, B = `http://127.0.0.1:${
 const WIN = process.platform === 'win32', MAC = process.platform === 'darwin';
 let failed = 0;
 const ok = (name, cond, info) => { if (!cond) failed++; console.log(cond ? 'PASS' : 'FAIL', name, cond ? '' : JSON.stringify(info)); };
+// A new connection each time: the test blocks for seconds while it runs system tools, and the server closes idle connections.
 const api = async (url, body, headers) => {
-  const r = await fetch(B + url, body ? { method: 'POST', body: JSON.stringify(body), headers } : undefined);
+  const r = await fetch(B + url, body ? { method: 'POST', body: JSON.stringify(body), headers: { connection: 'close', ...headers } } : { headers: { connection: 'close' } });
   const text = await r.text();
   try { return { http: r.status, ...JSON.parse(text) }; } catch { return { http: r.status, text }; }
 };
@@ -178,8 +179,18 @@ const has = (...p) => fs.existsSync(path.join(T, ...p));
     // Dropped folders and files: the page only knows names, the server must find the right places.
     const D1 = path.join(T, '拖曳 一'), D2 = path.join(T, '拖曳 二');
     for (const [d, n, body] of [[D1, 'd1.jpg', 'one'], [D2, 'd2.jpg', 'two!'], [D2, 'd3.jpg', 'three']]) { fs.mkdirSync(d, { recursive: true }); fs.writeFileSync(path.join(d, n), body); }
-    const drag = (...paths) => MAC && execFileSync('/usr/bin/osascript', ['-l', 'JavaScript', '-e', `ObjC.import('AppKit');
+    const put = (...paths) => execFileSync('/usr/bin/osascript', ['-l', 'JavaScript', '-e', `ObjC.import('AppKit');
       function run(a) { const pb = $.NSPasteboard.pasteboardWithName('Apple CFPasteboard drag'); pb.clearContents; const ok = pb.writeObjects($(a.map((p) => $.NSURL.fileURLWithPath(p)))); return 'wrote ' + ok + ', items ' + pb.pasteboardItems.count; }`, ...paths], { stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim();
+    // The writer exits at once (Finder doesn't), and macOS then sometimes keeps only part of it: read it back, write again if short.
+    const kept = () => +execFileSync('/usr/bin/osascript', ['-l', 'JavaScript', '-e', "ObjC.import('AppKit'); function run() { return String($.NSPasteboard.pasteboardWithName('Apple CFPasteboard drag').pasteboardItems.count); }"], { stdio: ['ignore', 'pipe', 'ignore'] });
+    const drag = (...paths) => {
+      if (!MAC) return '';
+      for (let i = 1; ; i++) {
+        const out = put(...paths), n = kept();
+        if (n === paths.length || i === 5) return out;
+        console.log(`test pasteboard kept ${n} of ${paths.length} items, writing again`);
+      }
+    };
     const names = async () => (await api('/api/state')).files.map((f) => f.name).sort().join();
     const wrote = drag(D1, D2);
     if (wrote) console.log('drag pasteboard:', wrote);

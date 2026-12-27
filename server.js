@@ -40,13 +40,21 @@ config.base ||= (config.defaults && config.defaults.targetDir) || [path.join(os.
 const tag = (id, key, name, color) => ({ id, key, name, color, dir: '' });
 const DELETE = () => tag('delete', 'd', 'delete', '#ff5a52');
 config.sets ||= [
-  { id: 'pick', name: '挑選', kind: 'all', mode: 'copy', tags: [tag('highlight', 'ArrowRight', 'highlight', '#f5a623'), DELETE(),
+  { id: 'pick', name: '挑選', kind: 'all', mode: 'copy', tags: [tag('highlight', '', 'highlight', '#f5a623'), DELETE(),
     tag('people', 'p', '人物', '#af52de'), tag('view', 's', '風景', '#34a853'), tag('food', 'f', '美食', '#0071e3')] },
-  { id: 'print', name: '列印', kind: 'image', mode: 'copy', tags: [tag('print', 'ArrowRight', '列印', '#f5a623'),
+  { id: 'print', name: '列印', kind: 'image', mode: 'copy', tags: [tag('print', '', '列印', '#f5a623'),
     tag('maybe', 'm', '列印_再考慮', '#0071e3'), DELETE()] },
-  { id: 'vlog', name: 'Vlog', kind: 'video', mode: 'copy', tags: [tag('main', 'ArrowRight', 'vlog_主畫面', '#f5a623'),
+  { id: 'vlog', name: 'Vlog', kind: 'video', mode: 'copy', tags: [tag('main', '', 'vlog_主畫面', '#f5a623'),
     tag('broll', 'b', 'vlog_空景', '#34a853'), tag('open', 'o', 'vlog_開場', '#0071e3'), tag('end', 'e', 'vlog_結尾', '#af52de'), DELETE()] },
 ];
+// `set.first` is the tag that → gives: a tag id, 'later' (mark now, choose the folder before moving), or
+// undefined (never asked). Before 2.4 → was an ordinary shortcut of one tag.
+// Before 2.7 a tag had one shortcut (`key`); now `keys` holds any number: letters, digits and Backspace.
+const keysOf = (t) => (Array.isArray(t.keys) ? t.keys.map(String) : t.key && t.key !== 'ArrowRight' ? [String(t.key), ...(t.id === 'delete' ? ['Backspace'] : [])] : []);
+for (const s of config.sets) for (const t of s.tags) { t.keys = keysOf(t).filter((k, i, all) => all.indexOf(k) === i && !s.tags.some((o) => o !== t && Array.isArray(o.keys) && o.keys.includes(k))); delete t.key; }
+// A tag can stand alone (`single`): giving it removes the other tags, and the other way round. Only "delete" does by default.
+const isSingle = (t) => t.single ?? t.id === 'delete';
+const PENDING = 'pending'; // stands in for a tag id while the folder is not chosen yet
 const activeSet = () => config.sets.find((s) => s.id === config.set) || config.sets[0];
 const tagDir = (t) => t.dir || path.join(config.base, t.name);
 
@@ -86,7 +94,9 @@ function folder(dir) {
   if (f.stash) { f.sets.pick = Object.fromEntries(f.stash.map((n) => [n, 'highlight'])); delete f.stash; } // from the first version
   return f;
 }
-const answers = (dir) => (folder(dir).sets[activeSet().id] ||= {}); // photo name -> tag id, for the active workflow
+const answers = (dir) => (folder(dir).sets[activeSet().id] ||= {}); // photo name -> [tag ids], for the active workflow
+const idsOf = (mine, name) => [mine[name] || []].flat(); // before 2.5 a photo had a single tag id
+const setIds = (mine, name, ids) => { if (ids.length) mine[name] = ids; else delete mine[name]; };
 
 // ---------- listing ----------
 const srcSizes = new Map(); // path -> size from the last listing (lets the cache skip touching the drive)
@@ -367,27 +377,63 @@ async function apiDrop({ folders = [], files = [] }) {
 }
 
 // ---------- settings ----------
-const RESERVED = new Set(['ArrowUp', 'ArrowDown', 'ArrowLeft']);
-async function apiSettings({ tags, base }) {
+async function apiSettings({ tags, base, first }) { // `first`: position in `tags` of the one → gives, or nothing to keep it
   if (!Array.isArray(tags) || !tags.length) throw new Error('至少需要一個標籤');
   if (typeof base !== 'string' || !(await isDir(base))) throw new Error(`找不到存放位置：${base}（硬碟沒接上？）`);
   const keys = new Set(), names = new Set(), ids = new Set();
   const clean = tags.map((t) => {
     const name = String(t.name || '').trim();
-    const key = String(t.key || '');
+    const mine = [...new Set(keysOf(t))];
     if (!name || /[<>:"/\\|?*\x00-\x1f]/.test(name) || /^\.|[. ]$/.test(name)) throw new Error(`標籤名稱不能當資料夾名稱：「${name}」`);
     if (names.has(name.toLowerCase())) throw new Error(`標籤名稱重複：${name}`);
-    if (!/^([a-z0-9]|ArrowRight)$/.test(key) || RESERVED.has(key)) throw new Error(`「${name}」還沒設定快速鍵`);
-    if (keys.has(key)) throw new Error(`快速鍵重複：${key === 'ArrowRight' ? '→' : key.toUpperCase()}`);
+    for (const key of mine) { // none is fine: the → menu reaches every tag
+      if (!/^([a-z0-9]|Backspace)$/.test(key)) throw new Error(`「${name}」的快速鍵只能是英文字母、數字或刪除鍵`);
+      if (keys.has(key)) throw new Error(`快速鍵重複：${key === 'Backspace' ? '⌫' : key.toUpperCase()}`);
+      keys.add(key);
+    }
     let id = String(t.id || '');
     if (!/^[\w-]{1,40}$/.test(id) || ids.has(id)) id = crypto.randomUUID();
-    names.add(name.toLowerCase()); keys.add(key); ids.add(id);
+    names.add(name.toLowerCase()); ids.add(id);
     const dir = t.dir ? path.resolve(String(t.dir)) : '';
-    return { id, key, name, dir, color: /^#[0-9a-f]{6}$/i.test(t.color) ? t.color : '#8e8e93' };
+    return { id, keys: mine, name, dir, single: isSingle({ id, single: typeof t.single === 'boolean' ? t.single : undefined }), color: /^#[0-9a-f]{6}$/i.test(t.color) ? t.color : '#8e8e93' };
   });
-  activeSet().tags = clean;
+  const set = activeSet();
+  set.tags = clean;
+  if (clean[first]) set.first = clean[first].id;
+  else if (set.first !== 'later' && !ids.has(set.first)) delete set.first;
   config.base = path.resolve(base);
   await saveConfig();
+}
+
+// The tag for a folder picked in Finder: the one that already goes there, or a new one named after it.
+async function apiAddTag({ dir }) {
+  if (typeof dir !== 'string' || !(await isDir(dir))) throw new Error(`找不到資料夾：${dir}`);
+  const set = activeSet(), full = path.resolve(dir);
+  let t = set.tags.find((x) => samePath(tagDir(x), full));
+  if (!t) {
+    const base = path.basename(full).replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').replace(/^\.+|[. ]+$/g, '') || '資料夾';
+    let name = base;
+    for (let i = 2; set.tags.some((x) => x.name.toLowerCase() === name.toLowerCase()); i++) name = `${base} (${i})`;
+    const colors = ['#34a853', '#0071e3', '#af52de', '#ff6ba9', '#00a3a3', '#a2845e'];
+    t = { id: crypto.randomUUID(), keys: [], name, color: colors[set.tags.length % colors.length], dir: full };
+    set.tags.push(t);
+    await saveConfig();
+  }
+  return { id: t.id };
+}
+// Choose what → means. Photos of the open folders that were waiting for this choice get the tag.
+async function apiFirst({ tag: id }) {
+  const set = activeSet();
+  if (id !== 'later' && !set.tags.some((t) => t.id === id)) throw new Error('bad tag');
+  set.first = id;
+  if (id !== 'later') {
+    for (const s of SOURCES) {
+      const mine = answers(s.dir);
+      for (const n of Object.keys(mine)) if (idsOf(mine, n).includes(PENDING) && (!s.only || s.only.includes(n))) mine[n] = [...new Set(idsOf(mine, n).map((x) => (x === PENDING ? id : x)))];
+    }
+  }
+  await Promise.all([saveConfig(), saveState()]);
+  return {};
 }
 
 // ---------- move / copy ----------
@@ -403,7 +449,8 @@ const exists = (p) => fsp.lstat(p).then(() => true, (e) => { if (e.code === 'ENO
 
 // Never overwrites: an identical file is reported, a different one with the same name gets "name (2).jpg".
 // `claimed` holds the names taken by files being copied at the same time, so two can never pick the same one.
-async function transferOne(src, dir, mode, claimed) {
+// `verify`: compare a copy byte for byte, because the original is about to leave.
+async function transferOne(src, dir, mode, claimed, verify = mode === 'move') {
   const { name, ext } = path.parse(src);
   let dst = path.join(dir, name + ext);
   for (let i = 2; ; i++) {
@@ -420,7 +467,7 @@ async function transferOne(src, dir, mode, claimed) {
     await fsp.copyFile(src, dst, fs.constants.COPYFILE_EXCL | fs.constants.COPYFILE_FICLONE); // instant clone where the disk supports it
     const st = await fsp.stat(src);
     await fsp.utimes(dst, st.atime, st.mtime); // keep the original date
-    const ok = mode === 'move' ? await sameContent(src, dst) : (await fsp.stat(dst)).size === st.size;
+    const ok = verify ? await sameContent(src, dst) : (await fsp.stat(dst)).size === st.size;
     if (!ok) throw new Error('複製後檢查不一致，原檔已保留');
   } catch (e) {
     if (e.code !== 'EEXIST') await fsp.rm(dst, { force: true }).catch(() => {}); // our own incomplete copy
@@ -442,19 +489,34 @@ async function exclusive(total, fn) {
 async function apiTransfer({ mode, plan }) {
   if (mode !== 'move' && mode !== 'copy') throw new Error('bad mode');
   // `plan` is exactly what the confirmation showed: { tagId: [photo keys] }.
-  const todo = [];
+  const todo = new Map(); // photo key -> { key, f, mine, tags }; a photo can go to several folders
   const set = activeSet();
   // Resolved now, so choosing other folders meanwhile can't change what is moved.
-  for (const t of set.tags) for (const key of (plan && plan[t.id]) || []) { const f = find(key); todo.push([t, key, f, f && answers(f.source.dir)]); }
-  for (const dir of new Set(todo.map((x) => x[2]?.source.dir).filter(Boolean))) if (!(await isDir(dir))) throw new Error(`找不到 ${dir}（硬碟沒接上？）`);
-  return exclusive(todo.length, async (j) => {
+  for (const t of set.tags) for (const key of (plan && plan[t.id]) || []) {
+    const f = find(key);
+    if (!todo.has(key)) todo.set(key, { key, f, mine: f && answers(f.source.dir), tags: [] });
+    if (!todo.get(key).tags.includes(t)) todo.get(key).tags.push(t);
+  }
+  const photos = [...todo.values()];
+  for (const dir of new Set(photos.map((x) => x.f?.source.dir).filter(Boolean))) if (!(await isDir(dir))) throw new Error(`找不到 ${dir}（硬碟沒接上？）`);
+  return exclusive(photos.reduce((n, p) => n + p.tags.length, 0), async (j) => {
     set.mode = mode;
     const ready = new Map(); // tag id -> promise of its folder
     const claimed = new Set();
     const results = [];
-    const one = async ([t, key, f, mine]) => {
+    // Moving to several folders: copy to all but the last, then move. If any copy fails the original stays.
+    const photo = async ({ key, f, mine, tags }) => {
+      let failed = false;
+      for (const [i, t] of tags.entries()) {
+        const last = i === tags.length - 1;
+        if (!(await one(t, key, f, mine, mode === 'move' && last ? 'move' : 'copy', failed))) failed = true;
+      }
+    };
+    const one = async (t, key, f, mine, how, failed) => {
       const dir = tagDir(t);
+      let ok = false;
       try {
+        if (how === 'move' && failed) throw new Error('另一個資料夾沒有成功，所以原檔先不移動');
         if (!f) throw new Error('bad name');
         if (samePath(dir, f.source.dir)) throw new Error('照片已經在這個資料夾裡');
         if (!ready.has(t.id)) {
@@ -462,14 +524,16 @@ async function apiTransfer({ mode, plan }) {
           ready.set(t.id, fsp.mkdir(dir).catch((e) => { if (e.code !== 'EEXIST') throw new Error(e.code === 'ENOENT' ? `找不到 ${path.dirname(dir)}（硬碟沒接上？）` : e.message); }));
         }
         await ready.get(t.id);
-        const status = await transferOne(f.file, dir, mode, claimed);
+        const status = await transferOne(f.file, dir, how, claimed, mode === 'move');
         results.push({ key, tag: t.id, status });
-        delete mine[f.name];
+        setIds(mine, f.name, idsOf(mine, f.name).filter((x) => x !== t.id));
+        ok = true;
       } catch (e) { results.push({ key, tag: t.id, status: 'error', error: e.message }); }
       j.done++;
+      return ok;
     };
     let next = 0;
-    await Promise.all(Array.from({ length: COPY_JOBS }, async () => { while (next < todo.length) await one(todo[next++]); }));
+    await Promise.all(Array.from({ length: COPY_JOBS }, async () => { while (next < photos.length) await photo(photos[next++]); }));
     await Promise.all([saveState(), saveConfig()]);
     return results;
   });
@@ -514,6 +578,86 @@ async function apiTrash({ keys }) {
   });
 }
 
+// ---------- cutting a video ----------
+// `keep`: the pieces to keep, [[start, end], ...] in seconds. They are joined into one video, re-encoded so that
+// every cut is exact. The result is made and checked in .cache first; the original is only read.
+const CUT_EXT = new Set(['.mov', '.mp4', '.m4v']);
+let cancelCut = null; // stops the encoder of the cut in progress
+const canCut = async () => IS_MAC || hasFfmpeg();
+async function cutVideo(src, out, keep, tmp, onProgress) {
+  const total = keep.reduce((n, [a, b]) => n + b - a, 0);
+  let stopped = false;
+  const encode = (cmd, args, onOut) => run(cmd, args, { onOut, onStart: (p) => { cancelCut = () => { stopped = true; p.kill('SIGKILL'); }; } })
+    .catch((e) => { throw stopped ? new Error('已取消，沒有改變任何檔案') : e; }).finally(() => { cancelCut = null; });
+  if (IS_MAC) {
+    const helper = async (...args) => JSON.parse(await run('/usr/bin/osascript', ['-l', 'JavaScript', path.join(ROOT, 'mac-cut.js'), ...args], { timeout: 120000 }));
+    const list = path.join(tmp, 'list.mov');
+    const made = await helper('make', src, list, JSON.stringify(keep)).catch(() => null);
+    if (made) {
+      await encode('/usr/bin/avconvert', ['--preset', 'PresetHEVCHighestQuality', '--source', list, '--output', out, '--disableMetadataFilter', '--progress'],
+        (d) => { const m = /([\d.]+)% complete\s*$/.exec(d); if (m) onProgress(+m[1]); });
+      const got = await helper('info', out).catch(() => ({}));
+      if (!got.video || Math.abs(got.seconds - made.seconds) > 0.5) throw new Error('剪出來的影片長度不對，沒有儲存');
+      return;
+    }
+    if (!(await hasFfmpeg())) throw new Error('這部影片的格式沒辦法剪輯');
+  }
+  const probe = async (file) => JSON.parse(await run('ffprobe', ['-v', 'error', '-show_entries', 'stream=codec_type,codec_name:format=duration', '-of', 'json', file], { timeout: 60000 }));
+  const { streams } = await probe(src);
+  const audio = streams.some((s) => s.codec_type === 'audio'), video = streams.find((s) => s.codec_type === 'video');
+  if (!video) throw new Error('這部影片的格式沒辦法剪輯');
+  const pieces = keep.map((_, i) => `[${i}:v:0]${audio ? `[${i}:a:0]` : ''}`).join('');
+  await encode('ffmpeg', ['-v', 'error', '-nostats', '-progress', 'pipe:1', ...keep.flatMap(([a, b]) => ['-ss', a.toFixed(3), '-t', (b - a).toFixed(3), '-i', src]),
+    '-filter_complex', `${pieces}concat=n=${keep.length}:v=1:a=${audio ? 1 : 0}[v]${audio ? '[a]' : ''}`, '-map', '[v]', ...(audio ? ['-map', '[a]', '-c:a', 'aac', '-b:a', '256k'] : []),
+    ...(video.codec_name === 'hevc' ? ['-c:v', 'libx265', '-preset', 'fast', '-crf', '18', '-tag:v', 'hvc1', '-x265-params', 'log-level=error'] : ['-c:v', 'libx264', '-preset', 'fast', '-crf', '17', '-pix_fmt', 'yuv420p']),
+    '-map_metadata', '0', '-movflags', '+faststart+use_metadata_tags', '-y', out],
+  (d) => { const m = /out_time_us=(\d+)/.exec(d); if (m) onProgress(Math.min(100, m[1] / 1e4 / total)); });
+  const got = await probe(out);
+  if (!(Math.abs(got.format.duration - total) <= 0.5)) throw new Error('剪出來的影片長度不對，沒有儲存');
+}
+async function apiCut({ key, keep, replace }) {
+  const f = find(key);
+  if (!f || kindOf(f.name) !== 'video') throw new Error('bad name');
+  if (!Array.isArray(keep) || !keep.length || keep.length > 100
+    || !keep.every((k, i) => Array.isArray(k) && k.length === 2 && k.every(Number.isFinite) && k[0] >= (i ? keep[i - 1][1] : 0) && k[1] - k[0] >= 0.05)) throw new Error('bad pieces');
+  const { name, ext } = path.parse(f.name), dir = f.source.dir;
+  const outExt = CUT_EXT.has(ext.toLowerCase()) ? ext : '.mp4';
+  if (replace && outExt !== ext) throw new Error('這個格式只能存成新片段');
+  return exclusive(100, async (j) => {
+    const tmp = await fsp.mkdtemp(path.join(CACHE, 'cut-'));
+    try {
+      const st = await fsp.stat(f.file), made = path.join(tmp, `out${outExt.toLowerCase()}`);
+      await cutVideo(f.file, made, keep, tmp, (p) => { j.done = Math.max(j.done, Math.floor(p * 0.95)); });
+      // Put it next to the original under a free name, and compare it with what was made.
+      const base = name.replace(/_剪輯( \(\d+\))?$/, '');
+      let clip = '';
+      for (let i = 1; ; i++) {
+        clip = `${base}_剪輯${i > 1 ? ` (${i})` : ''}${outExt}`;
+        try { await fsp.copyFile(made, path.join(dir, clip), fs.constants.COPYFILE_EXCL); break; }
+        catch (e) { if (e.code !== 'EEXIST') { await fsp.rm(path.join(dir, clip), { force: true }).catch(() => {}); throw e; } }
+      }
+      const file = path.join(dir, clip);
+      if (!(await sameContent(made, file))) { await fsp.rm(file, { force: true }); throw new Error('存檔後檢查不一致，原檔已保留'); }
+      // Keeps the original's date, a little later: it stays near the original in the list, and previews of the old version are not reused.
+      const date = new Date(+st.mtime + Math.max(2000, replace ? 0 : keep[0][0] * 1000));
+      await fsp.utimes(file, date, date);
+      if (replace) {
+        const now = await fsp.stat(f.file);
+        let error = now.size !== st.size || now.mtimeMs !== st.mtimeMs ? '原檔在剪輯時被改過' : '';
+        if (!error) await trashFiles([f.file]).catch((e) => { error = e.message; });
+        if (await exists(f.file)) {
+          await fsp.rm(file, { force: true }); // our own new file: the original is still there
+          throw new Error(`原檔沒有移到垃圾桶，所以沒有改變任何檔案。${error}`);
+        }
+        await fsp.rename(file, f.file);
+        await fsp.rm(transcodedPath(f.file), { force: true });
+        clip = f.name;
+      } else if (f.source.only) { f.source.only.push(clip); await saveConfig(); }
+      return { key: `${f.source.id}/${clip}`, name: clip };
+    } finally { await fsp.rm(tmp, { recursive: true, force: true }).catch(() => {}); }
+  });
+}
+
 function revealFile(file) {
   if (IS_MAC) return run('/usr/bin/open', ['-R', file]);
   // explorer.exe needs the exact form /select,"C:\path" — so bypass Node's argument quoting.
@@ -522,13 +666,14 @@ function revealFile(file) {
 
 // ---------- media helpers ----------
 // Resolves with stdout. `timeout` (ms) kills a stuck tool; 0 = wait forever.
-function run(cmd, args, { timeout = 0, input } = {}) {
+function run(cmd, args, { timeout = 0, input, onOut, onStart } = {}) {
   return new Promise((resolve, reject) => {
     const p = spawn(cmd, args, { windowsHide: true, timeout });
     let err = '';
     const out = [];
     if (input !== undefined) { p.stdin.on('error', () => {}); p.stdin.end(input); }
-    p.stdout.on('data', (d) => out.push(d));
+    onStart?.(p);
+    p.stdout.on('data', (d) => (onOut ? onOut(String(d)) : out.push(d)));
     p.stderr.on('data', (d) => { err += d; if (err.length > 8000) err = err.slice(-8000); });
     p.on('error', reject);
     p.on('close', (code) => (code === 0 ? resolve(Buffer.concat(out).toString('utf8')) : reject(new Error(`${cmd} exited ${code}: ${err.slice(-600)}`))));
@@ -888,11 +1033,11 @@ async function apiState() {
   const set = activeSet();
   const tags = await Promise.all(set.tags.map(async (t) => {
     const p = tagDir(t);
-    return { ...t, path: p, exists: await isDir(p), count: await countMedia(p) };
+    return { ...t, single: isSingle(t), path: p, exists: await isDir(p), count: await countMedia(p) };
   }));
-  const base = { mac: IS_MAC, win: IS_WIN, base: config.base, baseOk: await isDir(config.base), mode: set.mode, tags,
+  const base = { mac: IS_MAC, win: IS_WIN, base: config.base, baseOk: await isDir(config.base), mode: set.mode, tags, first: set.first || null,
     set: set.id, kind: set.kind, sets: config.sets.map(({ id, name }) => ({ id, name })), advance: config.advance !== false,
-    sort: config.sort || 'old', recent: state.recent, readAhead: READ_AHEAD };
+    canCut: await canCut(), sort: config.sort || 'old', recent: state.recent, readAhead: READ_AHEAD };
   const list = SOURCES, srcId = selection();
   const lists = await Promise.all(list.map(async (s) => ((await isDir(s.dir)) ? listMedia(s.dir, s.only) : null)));
   // Folders with the same name are told apart by their parent.
@@ -902,10 +1047,10 @@ async function apiState() {
   const files = list.flatMap((s, i) => (lists[i] || []).map((f) => ({ key: `${s.id}/${f.name}`, src: s.id, ...f })));
   if (srcId === selection()) warmThumbs(files);
   // Only return tags for photos that are here; keep the rest (they may belong to a wider selection).
-  const ids = new Set(set.tags.map((t) => t.id));
+  const ids = new Set([PENDING, ...set.tags.map((t) => t.id)]);
   const assigned = {};
   const mine = new Map(list.map((s) => [s.id, answers(s.dir)]));
-  for (const f of files) { const t = mine.get(f.src)[f.name]; if (ids.has(t)) assigned[f.key] = t; }
+  for (const f of files) { const t = idsOf(mine.get(f.src), f.name).filter((x) => ids.has(x)); if (t.length) assigned[f.key] = t; }
   const before = list.length === 1 && folder(list[0].dir).last;
   const last = state.last?.selection === srcId ? state.last.key : before ? `${list[0].id}/${before}` : null;
   return { ...base, srcId, sources, files, assigned, last };
@@ -914,6 +1059,8 @@ async function apiState() {
 const POST = {
   '/api/pick': apiPick,
   '/api/drop': apiDrop,
+  '/api/first': apiFirst,
+  '/api/addtag': apiAddTag,
   '/api/open': async ({ sources }) => {
     if (!Array.isArray(sources)) throw new Error('bad request');
     await openSources(sources.map((s) => ({ dir: String(s?.path || ''), only: Array.isArray(s?.names) ? s.names.map(String) : null })));
@@ -922,11 +1069,12 @@ const POST = {
   '/api/settings': async (b) => { await apiSettings(b); return {}; },
   '/api/transfer': async (b) => ({ results: await apiTransfer(b) }),
   '/api/trash': apiTrash,
-  '/api/tag': async ({ key, tag }) => {
+  '/api/cut': apiCut,
+  '/api/cut/cancel': async () => { cancelCut?.(); return {}; },
+  '/api/tag': async ({ key, tags }) => { // the complete list of tags for one photo
     const f = find(key);
-    if (!f || (tag && !activeSet().tags.some((t) => t.id === tag))) throw new Error('bad tag');
-    const mine = answers(f.source.dir);
-    if (tag) mine[f.name] = tag; else delete mine[f.name];
+    if (!f || !Array.isArray(tags) || !tags.every((id) => id === PENDING || activeSet().tags.some((t) => t.id === id))) throw new Error('bad tag');
+    setIds(answers(f.source.dir), f.name, [...new Set(tags)]);
     await saveState();
     return {};
   },

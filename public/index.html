@@ -18,12 +18,15 @@
     <div class="side-head"><span>標籤</span><button class="link" id="editTags">編輯…</button></div>
     <nav id="tags"></nav>
     <div class="side-foot">
-      <label class="hint check"><input type="checkbox" id="advance"> 標記後跳到下一張</label>
+      <label class="hint check" title="第一次按 → 會停在同一張，方便再按一次 → 選資料夾"><input type="checkbox" id="advance"> 標記後跳到下一張</label>
+      <div class="hint"><kbd>→</kbd> 放進預設資料夾</div>
+      <div class="hint"><kbd>→</kbd><kbd>→</kbd> 選資料夾，可複選</div>
       <div class="hint"><kbd>↑</kbd><kbd>↓</kbd> 上一張 / 下一張</div>
       <div class="hint"><kbd>←</kbd> 取消標籤</div>
       <div class="hint"><kbd>空白鍵</kbd> 播放 / 放大檢查</div>
       <div class="hint"><kbd>⇧←</kbd><kbd>⇧→</kbd> 影片快轉 3 秒</div>
-      <div class="hint"><kbd id="delKey">⌫</kbd> <span data-bin>移到垃圾桶</span></div>
+      <div class="hint"><kbd>↩</kbd> 剪輯影片</div>
+      <div class="hint" id="delHint"><kbd id="delKey">⌫</kbd> <span data-bin>移到垃圾桶</span></div>
     </div>
   </aside>
 
@@ -41,11 +44,35 @@
 
   <main class="viewer">
     <div class="stage" id="stage"></div>
+    <section class="cut" id="cut" hidden>
+      <div class="cut-row">
+        <button id="cPlay" aria-label="播放或暫停">▶</button>
+        <span class="time" id="cTime"></span>
+        <span class="grow" id="cHint"></span>
+        <span class="time" id="cLen"></span>
+      </div>
+      <div class="line-box" id="line">
+        <canvas id="film" height="52"></canvas>
+        <div id="gone"></div>
+        <div class="sel" id="sel" hidden><i data-e="0"></i><i data-e="1"></i></div>
+        <div class="head" id="head"></div>
+      </div>
+      <div class="cut-row">
+        <button id="cKeep">留下這段 <kbd>↩</kbd></button>
+        <button id="cDrop" class="danger">刪掉這段 <kbd>⌫</kbd></button>
+        <button id="cUndo">復原</button>
+        <span class="grow"></span>
+        <button id="cExit">取消</button>
+        <button id="cReplace">存回原檔…</button>
+        <button id="cSave" class="primary">存成新片段</button>
+      </div>
+    </section>
     <footer class="info">
-      <span class="pill" id="pill" hidden></span>
+      <span class="pills" id="pill" hidden></span>
       <span class="fname" id="fname"></span>
       <span class="from" id="from" hidden></span>
       <span class="meta" id="meta"></span>
+      <button id="edit" hidden title="按 Enter 也可以">✂ 剪輯</button>
       <button id="reveal" hidden></button>
       <button id="trash" class="danger" hidden data-bin>移到垃圾桶</button>
     </footer>
@@ -54,7 +81,7 @@
   <dialog id="settings">
     <form method="dialog">
       <h2>標籤與快速鍵</h2>
-      <p class="sub">標籤名稱就是資料夾名稱。資料夾會在開始整理時才建立。</p>
+      <p class="sub">標籤名稱就是資料夾名稱。資料夾會在開始整理時才建立。<br>「可複選」能和其他標籤一起貼；「唯一」（例如 delete）貼上時會拿掉其他標籤。<br>快速鍵可以設好幾個：按 ＋ 加一個，點已有的鍵就移除。</p>
       <div id="tagRows"></div>
       <button type="button" class="link" id="addTag">＋ 新增標籤</button>
       <div class="base">
@@ -77,6 +104,7 @@
     </form>
   </dialog>
 
+  <div class="menu" id="menu" role="listbox" hidden></div>
   <div class="veil" id="veil" hidden>請在系統視窗中選擇…<small>如果沒看到，可能在瀏覽器後面</small></div>
   <div class="drop" id="drop" hidden><div>放開就能開始挑選<small>可以一次放多個資料夾，裡面的小資料夾也會一起打開</small></div></div>
   <div class="toast" id="toast" role="status"></div>
